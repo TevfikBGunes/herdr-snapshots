@@ -1,6 +1,7 @@
 // Herdr mod: AGY Snapshots
 // Save and restore Herdr layouts with exact Antigravity (agy) conversation IDs,
-// resuming empty keep:true shells in place after reboot.
+// multi-agent / allowlisted command support, space & single-tab restore,
+// external volume safety checks, auto-save toggle, and 2-step delete confirmation.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -20,14 +21,36 @@ function formatTime(iso) {
   return iso.replace("T", " ").slice(0, 16);
 }
 
+function groupBySpace(list) {
+  const groups = [];
+  const map = new Map();
+  for (const term of list || []) {
+    const sp = term.space || (term.where && term.where.includes(" / ") ? term.where.split(" / ")[0] : "Other");
+    if (!map.has(sp)) {
+      const g = { space: sp, items: [] };
+      map.set(sp, g);
+      groups.push(g);
+    }
+    map.get(sp).items.push(term);
+  }
+  return groups;
+}
+
 export default class AgySnapshot extends View {
   init(_props, cx) {
     this.snapshots = [];
+    this.autosave = false;
     this.expanded = null;
+    this.confirmDelete = null;
+    this.pendingVolumeRestore = null; // { name, opts, missingVolumes }
     this.busy = false;
     this.status = "";
     this.error = "";
-    this.input = InputState.new({ placeholder: "Snapshot name (default)" });
+    this.inputFocused = false;
+    this.input = InputState.new({ placeholder: "Snapshot name (default) — Enter to save" });
+    this.input.on("submit", (_e, cx) => this.saveSnapshot(cx));
+    this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.handle = cx.focus_handle();
     if (checking()) return;
     this.refresh(cx);
@@ -43,6 +66,7 @@ export default class AgySnapshot extends View {
         const res = await exec(this.binPath(), ["list", "--json"]);
         const data = JSON.parse(res.stdout || "{}");
         this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+        this.autosave = Boolean(data.autosave);
         this.error = "";
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -51,10 +75,41 @@ export default class AgySnapshot extends View {
     });
   }
 
+  toggleAutosave(cx) {
+    if (this.busy) return;
+    const action = this.autosave ? "disable" : "enable";
+    this.busy = true;
+    this.status = action === "enable" ? "Enabling auto-save (10m)…" : "Disabling auto-save…";
+    this.error = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.binPath(), ["autosave", action, "--json"]);
+        const info = JSON.parse(res.stdout || "{}");
+        this.autosave = Boolean(info.enabled);
+        if (res.code !== 0) {
+          this.error = info.error || (res.stderr || "Autosave toggle failed").trim();
+          this.status = "";
+        } else {
+          this.status = this.autosave ? "Auto-save ON (every 10 min)" : "Auto-save OFF";
+          notify({ title: "AGY Auto-save", body: this.status, level: "info" });
+        }
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+        this.status = "";
+      }
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
   saveSnapshot(cx) {
     if (this.busy) return;
     const name = (this.input.value() || "").trim() || "default";
     this.busy = true;
+    this.confirmDelete = null;
+    this.pendingVolumeRestore = null;
     this.status = `Saving '${name}'…`;
     this.error = "";
     cx.notify();
@@ -67,12 +122,13 @@ export default class AgySnapshot extends View {
           this.status = "";
         } else {
           const info = JSON.parse(res.stdout || "{}");
-          const msg = `'${info.name}' saved (${info.count} terminals, ${info.agy_count} agy)`;
+          const msg = `'${info.name}' saved (${info.count} tabs · ${info.agy_count} agy)`;
           this.status = msg;
           notify({ title: "AGY Snapshot Saved", body: msg, level: "info" });
           const listRes = await exec(this.binPath(), ["list", "--json"]);
           const data = JSON.parse(listRes.stdout || "{}");
           this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+          this.autosave = Boolean(data.autosave);
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -83,23 +139,42 @@ export default class AgySnapshot extends View {
     });
   }
 
-  restoreSnapshot(name, cx) {
+  restoreSnapshot(name, opts, cx) {
     if (this.busy) return;
+    const { space = null, tab = null, allowMissingVolumes = false } = opts || {};
     this.busy = true;
-    this.status = `Restoring '${name}'…`;
+    this.confirmDelete = null;
+    this.pendingVolumeRestore = null;
+    const scopeLabel = tab ? `tab` : (space ? `space '${space}'` : `'${name}'`);
+    this.status = `Restoring ${scopeLabel}…`;
     this.error = "";
     cx.notify();
 
+    const argv = ["restore", name, "--json"];
+    if (space) argv.push("--space", space);
+    if (tab) argv.push("--tab", tab);
+    if (allowMissingVolumes) argv.push("--allow-missing-volumes");
+
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(this.binPath(), ["restore", name, "--json"], { timeout: 60000 });
+        const res = await exec(this.binPath(), argv, { timeout: 60000 });
         const info = JSON.parse(res.stdout || "{}");
-        const msg = `${info.resumed_in_place ?? 0} in-place, ${info.started_new ?? 0} new, ${info.skipped ?? 0} skipped`;
-        if (res.code !== 0) {
-          this.error = (info.errors?.join("; ") || res.stderr || "Restore had errors").trim();
+        if (info.blocked_by_missing_volumes) {
+          this.pendingVolumeRestore = {
+            name,
+            opts: { space, tab },
+            missingVolumes: info.missing_volumes || [],
+          };
+          this.status = "";
+          this.error = "";
+        } else {
+          const msg = `${info.resumed_in_place ?? 0} in-place, ${info.started_new ?? 0} new, ${info.skipped ?? 0} skipped`;
+          if (res.code !== 0) {
+            this.error = (info.errors?.join("; ") || res.stderr || "Restore had errors").trim();
+          }
+          this.status = `Restored ${scopeLabel}: ${msg}`;
+          notify({ title: "AGY Snapshot Restored", body: `${scopeLabel}: ${msg}`, level: res.code === 0 ? "info" : "warning" });
         }
-        this.status = `Restored '${name}': ${msg}`;
-        notify({ title: "AGY Snapshot Restored", body: msg, level: res.code === 0 ? "info" : "warning" });
       } catch (e) {
         this.error = String(e?.message ?? e);
         this.status = "";
@@ -112,6 +187,7 @@ export default class AgySnapshot extends View {
   deleteSnapshot(name, cx) {
     if (this.busy) return;
     this.busy = true;
+    this.confirmDelete = null;
     this.status = `Deleting '${name}'…`;
     this.error = "";
     cx.notify();
@@ -127,6 +203,7 @@ export default class AgySnapshot extends View {
           const listRes = await exec(this.binPath(), ["list", "--json"]);
           const data = JSON.parse(listRes.stdout || "{}");
           this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+          this.autosave = Boolean(data.autosave);
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -154,7 +231,7 @@ export default class AgySnapshot extends View {
       .text_size(12)
       .child(
         h_flex()
-          .h(24)
+          .h(26)
           .items_center()
           .justify_between()
           .child(
@@ -174,17 +251,38 @@ export default class AgySnapshot extends View {
               ),
           )
           .child(
-            div()
-              .id("agy-snap-esc")
-              .px(6)
-              .py(2)
-              .rounded(5)
-              .text_size(11)
-              .text_color(t.dim)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click(() => closeOverlay(props().overlay))
-              .child("Esc"),
+            h_flex()
+              .items_center()
+              .gap(8)
+              .child(
+                div()
+                  .id("agy-snap-autosave")
+                  .px(8)
+                  .py(3)
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(this.autosave ? t.done : t.border)
+                  .text_size(11)
+                  .text_color(this.autosave ? t.done : t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.toggleAutosave(cx))
+                  .child(this.autosave ? "Auto-save: ON" : "Auto-save: OFF"),
+              )
+              .child(
+                div()
+                  .id("agy-snap-esc")
+                  .px(6)
+                  .py(2)
+                  .rounded(5)
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => closeOverlay(props().overlay))
+                  .child("Esc"),
+              ),
           ),
       )
       .child(
@@ -198,7 +296,7 @@ export default class AgySnapshot extends View {
               .px(10)
               .rounded(8)
               .border_1()
-              .border_color(t.border)
+              .border_color(this.inputFocused ? t.accent : t.border)
               .bg(t.background)
               .text_size(12.5)
               .text_color(t.foreground),
@@ -220,6 +318,62 @@ export default class AgySnapshot extends View {
               .child(this.busy ? "Working…" : "Save Snapshot"),
           ),
       )
+      .when(Boolean(this.pendingVolumeRestore), (el) => {
+        const p = this.pendingVolumeRestore;
+        return el.child(
+          v_flex()
+            .p(10)
+            .rounded(8)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.blocked)
+            .gap(8)
+            .child(
+              div()
+                .text_size(11.5)
+                .text_color(t.blocked)
+                .child(`External drive not mounted: ${p.missingVolumes.join(", ")}. Plug it in first or restore into $HOME anyway.`),
+            )
+            .child(
+              h_flex()
+                .gap(8)
+                .justify_end()
+                .child(
+                  div()
+                    .id("agy-vol-cancel")
+                    .px(10)
+                    .py(4)
+                    .rounded(6)
+                    .bg(t.surface)
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => {
+                      this.pendingVolumeRestore = null;
+                      cx.notify();
+                    })
+                    .child("Cancel"),
+                )
+                .child(
+                  div()
+                    .id("agy-vol-force")
+                    .px(10)
+                    .py(4)
+                    .rounded(6)
+                    .bg(t.blocked)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.solid_foreground)
+                    .cursor_pointer()
+                    .on_click((_e, cx) =>
+                      this.restoreSnapshot(p.name, { ...p.opts, allowMissingVolumes: true }, cx),
+                    )
+                    .child("Restore Anyway"),
+                ),
+            ),
+        );
+      })
       .when(Boolean(this.error), (el) =>
         el.child(
           div()
@@ -260,10 +414,15 @@ export default class AgySnapshot extends View {
                     .rounded(8)
                     .bg(t.surface)
                     .text_color(t.muted)
-                    .child("No saved snapshots yet. Click 'Save Snapshot' to capture your current layout."),
+                    .child("No saved snapshots yet. Click 'Save Snapshot' or press Enter to capture your current layout."),
                 ]
               : this.snapshots.map((snap) => {
                   const isOpen = this.expanded === snap.name;
+                  const isConfirming = this.confirmDelete === snap.name;
+                  const missingVols = snap.missing_volumes || [];
+                  const metaParts = [`${snap.count} tabs`, `${snap.agy_count} agy`];
+                  if ((snap.cmd_count || 0) > 0) metaParts.push(`${snap.cmd_count} cmd`);
+
                   return v_flex()
                     .id(`snap-card-${snap.name}`)
                     .rounded(8)
@@ -287,6 +446,18 @@ export default class AgySnapshot extends View {
                                 .items_center()
                                 .gap(6)
                                 .child(div().font_semibold().text_size(13).text_color(t.foreground).child(snap.name))
+                                .when(Boolean(snap.is_auto), (el) =>
+                                  el.child(
+                                    div()
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(4)
+                                      .bg(t.raised)
+                                      .text_size(10)
+                                      .text_color(t.done)
+                                      .child("auto"),
+                                  ),
+                                )
                                 .child(
                                   div()
                                     .px(6)
@@ -295,7 +466,19 @@ export default class AgySnapshot extends View {
                                     .bg(t.raised)
                                     .text_size(10.5)
                                     .text_color(t.muted)
-                                    .child(`${snap.count} tabs · ${snap.agy_count} agy`),
+                                    .child(metaParts.join(" · ")),
+                                )
+                                .when(missingVols.length > 0, (el) =>
+                                  el.child(
+                                    div()
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(4)
+                                      .bg(t.raised)
+                                      .text_size(10)
+                                      .text_color(t.blocked)
+                                      .child(`unmounted: ${missingVols.join(", ")}`),
+                                  ),
                                 ),
                             )
                             .child(div().text_size(11).text_color(t.dim).child(formatTime(snap.saved_at))),
@@ -333,67 +516,174 @@ export default class AgySnapshot extends View {
                                 .text_color(t.accent_foreground)
                                 .cursor_pointer()
                                 .hover((s) => s.bg(t.solid).text_color(t.solid_foreground))
-                                .on_click((_e, cx) => this.restoreSnapshot(snap.name, cx))
+                                .on_click((_e, cx) => this.restoreSnapshot(snap.name, {}, cx))
                                 .child("Restore"),
                             )
-                            .child(
-                              div()
-                                .id(`snap-del-${snap.name}`)
-                                .px(7)
-                                .py(4)
-                                .rounded(6)
-                                .text_size(11)
-                                .text_color(t.dim)
-                                .cursor_pointer()
-                                .hover((s) => s.bg(t.hover).text_color(t.blocked))
-                                .on_click((_e, cx) => this.deleteSnapshot(snap.name, cx))
-                                .child("×"),
+                            .when(!isConfirming, (el) =>
+                              el.child(
+                                div()
+                                  .id(`snap-del-${snap.name}`)
+                                  .px(7)
+                                  .py(4)
+                                  .rounded(6)
+                                  .text_size(11)
+                                  .text_color(t.dim)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(t.hover).text_color(t.blocked))
+                                  .on_click((_e, cx) => {
+                                    this.confirmDelete = snap.name;
+                                    cx.notify();
+                                  })
+                                  .child("×"),
+                              ),
+                            )
+                            .when(isConfirming, (el) =>
+                              el.child(
+                                h_flex()
+                                  .gap(4)
+                                  .child(
+                                    div()
+                                      .id(`snap-del-confirm-${snap.name}`)
+                                      .px(7)
+                                      .py(4)
+                                      .rounded(6)
+                                      .bg(t.blocked)
+                                      .text_size(10.5)
+                                      .font_semibold()
+                                      .text_color(t.solid_foreground)
+                                      .cursor_pointer()
+                                      .on_click((_e, cx) => this.deleteSnapshot(snap.name, cx))
+                                      .child("Delete?"),
+                                  )
+                                  .child(
+                                    div()
+                                      .id(`snap-del-cancel-${snap.name}`)
+                                      .px(6)
+                                      .py(4)
+                                      .rounded(6)
+                                      .bg(t.raised)
+                                      .text_size(10.5)
+                                      .text_color(t.muted)
+                                      .cursor_pointer()
+                                      .on_click((_e, cx) => {
+                                        this.confirmDelete = null;
+                                        cx.notify();
+                                      })
+                                      .child("No"),
+                                  ),
+                              ),
                             ),
                         ),
                     )
-                    .when(isOpen, (el) =>
-                      el.child(
+                    .when(isOpen, (el) => {
+                      const groups = groupBySpace(snap.terminals);
+                      return el.child(
                         v_flex()
-                          .pt(6)
+                          .pt(8)
                           .border_t_1()
                           .border_color(t.border)
-                          .gap(3)
+                          .gap(8)
                           .children(
-                            (snap.terminals || []).map((term, idx) =>
-                              h_flex()
-                                .id(`snap-term-${snap.name}-${idx}`)
-                                .items_center()
-                                .justify_between()
-                                .gap(8)
-                                .text_size(11)
+                            groups.map((grp, gIdx) =>
+                              v_flex()
+                                .id(`snap-grp-${snap.name}-${gIdx}`)
+                                .gap(4)
                                 .child(
                                   h_flex()
                                     .items_center()
-                                    .gap(6)
-                                    .min_w(0)
+                                    .justify_between()
                                     .child(
                                       div()
-                                        .w(34)
-                                        .text_color(term.kind === "agy" ? t.accent : t.dim)
-                                        .child(term.kind),
+                                        .text_size(11)
+                                        .font_semibold()
+                                        .text_color(t.muted)
+                                        .child(`${grp.space} (${grp.items.length})`),
                                     )
                                     .child(
                                       div()
-                                        .truncate()
-                                        .text_color(t.foreground)
-                                        .child(term.where || term.address),
+                                        .id(`snap-restore-sp-${snap.name}-${gIdx}`)
+                                        .px(7)
+                                        .py(2)
+                                        .rounded(4)
+                                        .bg(t.raised)
+                                        .text_size(10.5)
+                                        .text_color(t.accent)
+                                        .cursor_pointer()
+                                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                        .on_click((_e, cx) =>
+                                          this.restoreSnapshot(snap.name, { space: grp.space }, cx),
+                                        )
+                                        .child("Restore Space"),
                                     ),
                                 )
-                                .child(
-                                  div()
-                                    .truncate()
-                                    .text_color(t.dim)
-                                    .child(term.conversation_title || term.conversation_id || term.cwd),
+                                .children(
+                                  grp.items.map((term, idx) => {
+                                    const tabKey = term.tab_id || term.address || term.where;
+                                    const kindColor =
+                                      term.kind === "agy"
+                                        ? t.accent
+                                        : term.kind === "agent"
+                                          ? t.done
+                                          : term.kind === "cmd"
+                                            ? t.working
+                                            : t.dim;
+                                    return h_flex()
+                                      .id(`snap-term-${snap.name}-${gIdx}-${idx}`)
+                                      .items_center()
+                                      .justify_between()
+                                      .gap(8)
+                                      .pl(6)
+                                      .py(2)
+                                      .rounded(4)
+                                      .hover((s) => s.bg(t.raised))
+                                      .text_size(11)
+                                      .child(
+                                        h_flex()
+                                          .items_center()
+                                          .gap(6)
+                                          .min_w(0)
+                                          .flex_1()
+                                          .child(div().w(38).text_color(kindColor).child(term.kind))
+                                          .child(
+                                            div()
+                                              .truncate()
+                                              .text_color(t.foreground)
+                                              .child(term.where || term.address),
+                                          )
+                                          .child(
+                                            div()
+                                              .truncate()
+                                              .text_color(t.dim)
+                                              .child(
+                                                term.conversation_title ||
+                                                  (term.restore_argv && term.restore_argv.length > 0
+                                                    ? term.restore_argv.join(" ")
+                                                    : term.cwd),
+                                              ),
+                                          ),
+                                      )
+                                      .child(
+                                        div()
+                                          .id(`snap-run-tab-${snap.name}-${gIdx}-${idx}`)
+                                          .px(6)
+                                          .py(1)
+                                          .rounded(4)
+                                          .bg(t.raised)
+                                          .text_size(10.5)
+                                          .text_color(t.muted)
+                                          .cursor_pointer()
+                                          .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
+                                          .on_click((_e, cx) =>
+                                            this.restoreSnapshot(snap.name, { tab: tabKey }, cx),
+                                          )
+                                          .child("▶"),
+                                      );
+                                  }),
                                 ),
                             ),
                           ),
-                      ),
-                    );
+                      );
+                    });
                 }),
           ),
       );
