@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERDR_BIN = os.environ.get("HERDR_CORE_BIN", str(Path.home() / ".local/bin/herdr-core"))
+HERDR_APP_BIN = os.environ.get("HERDR_APP_BIN", str(Path.home() / ".local/bin/herdr-app"))
 HERDR_STATE_DIR = Path.home() / ".local/state/herdr-core/default"
 TERMINALS_JSON = HERDR_STATE_DIR / "terminals.json"
 DOCS_JSON = HERDR_STATE_DIR / "docs.json"
@@ -187,6 +188,132 @@ def find_missing_volumes(entries: list[dict]) -> list[str]:
     return sorted(missing)
 
 
+def _walk_split_node(
+    node: dict,
+    path_parts: list[str],
+    leaves: list[dict],
+    parent_direction: str | None = None,
+) -> dict:
+    """Recursively walk a Herdr tab layout node (row/column/block) in DFS order."""
+    ntype = node.get("type") or "block"
+    out: dict = {"type": ntype}
+    if node.get("id"):
+        out["id"] = node["id"]
+    if node.get("name"):
+        out["name"] = node["name"]
+    if node.get("size") is not None:
+        out["size"] = node["size"]
+    if node.get("weight") is not None:
+        out["weight"] = node["weight"]
+    if node.get("ratio") is not None:
+        out["ratio"] = node["ratio"]
+
+    if ntype == "block":
+        content = node.get("content") or {}
+        terminal = content.get("terminal")
+        if terminal:
+            out["terminal"] = terminal
+            leaves.append(
+                {
+                    "pane_id": node.get("id") or "",
+                    "pane_name": node.get("name") or "",
+                    "terminal": terminal,
+                    "split_path": "/".join(path_parts) if path_parts else "0",
+                    "parent_direction": parent_direction,
+                }
+            )
+        elif content.get("mod"):
+            out["mod"] = content["mod"]
+            if content.get("props") is not None:
+                out["props"] = content["props"]
+        return out
+
+    direction = "right" if ntype == "row" else ("down" if ntype == "column" else parent_direction)
+    children_out = []
+    for idx, ch in enumerate(node.get("children") or []):
+        if not isinstance(ch, dict):
+            continue
+        children_out.append(_walk_split_node(ch, path_parts + [str(idx)], leaves, parent_direction=direction))
+    out["children"] = children_out
+    return out
+
+
+def parse_docs_layout(docs: dict | None) -> dict:
+    """Parse docs.json recursively for DFS pane order, pane metadata, and tab split trees."""
+    order_index: dict[str, int] = {}
+    space_name_by_id: dict[str, str] = {}
+    space_id_by_name: dict[str, str] = {}
+    pane_meta_by_terminal: dict[str, dict] = {}
+    tab_layouts: dict[str, dict] = {}
+
+    if not docs:
+        return {
+            "order_index": order_index,
+            "space_name_by_id": space_name_by_id,
+            "space_id_by_name": space_id_by_name,
+            "pane_meta_by_terminal": pane_meta_by_terminal,
+            "tab_layouts": tab_layouts,
+        }
+
+    idx = 0
+    spaces = docs.get("herdr-app", {}).get("value", {}).get("spaces", [])
+    for sp in spaces:
+        if not isinstance(sp, dict):
+            continue
+        sid = sp.get("id") or ""
+        sname = sp.get("name") or ""
+        sfolder = sp.get("folder") or ""
+        if sid and sname:
+            space_name_by_id[sid] = sname
+            space_id_by_name.setdefault(sname, sid)
+
+        for tb in sp.get("tabs", []):
+            if not isinstance(tb, dict):
+                continue
+            tb_id = tb.get("id") or ""
+            tb_name = tb.get("name") or ""
+            root = tb.get("root")
+            leaves: list[dict] = []
+            split_tree = _walk_split_node(root, [], leaves) if isinstance(root, dict) else None
+
+            pane_count = len(leaves)
+            for p_idx, leaf in enumerate(leaves):
+                addr = leaf["terminal"]
+                order_index[addr] = idx
+                idx += 1
+                pane_meta_by_terminal[addr] = {
+                    "pane_id": leaf["pane_id"],
+                    "pane_name": leaf["pane_name"],
+                    "split_path": leaf["split_path"],
+                    "parent_direction": leaf["parent_direction"],
+                    "tab_id": tb_id,
+                    "tab_name": tb_name,
+                    "space_id": sid,
+                    "space_name": sname,
+                    "pane_index": p_idx,
+                    "tab_pane_count": pane_count,
+                }
+
+            if tb_id and split_tree is not None:
+                tab_layouts[tb_id] = {
+                    "tab_id": tb_id,
+                    "tab_name": tb_name,
+                    "space_id": sid,
+                    "space_name": sname,
+                    "space_folder": sfolder,
+                    "pane_count": pane_count,
+                    "split_tree": split_tree,
+                }
+
+    return {
+        "order_index": order_index,
+        "space_name_by_id": space_name_by_id,
+        "space_id_by_name": space_id_by_name,
+        "pane_meta_by_terminal": pane_meta_by_terminal,
+        "tab_layouts": tab_layouts,
+    }
+
+
 def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, list[tuple[str, str, str]]]:
     if not TERMINALS_JSON.exists():
         raise FileNotFoundError(f"{TERMINALS_JSON} bulunamadı.")
@@ -199,21 +326,11 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
     docs = json.loads(DOCS_JSON.read_text(encoding="utf-8")) if DOCS_JSON.exists() else None
     convs = fetch_agy_conversations()
 
-    order_index: dict[str, int] = {}
-    space_name_by_id: dict[str, str] = {}
-    if docs:
-        idx = 0
-        for sp in docs.get("herdr-app", {}).get("value", {}).get("spaces", []):
-            sid = sp.get("id")
-            sname = sp.get("name") or ""
-            if sid and sname:
-                space_name_by_id[sid] = sname
-            for tb in sp.get("tabs", []):
-                for ch in tb.get("root", {}).get("children", []):
-                    addr = (ch.get("content") or {}).get("terminal")
-                    if addr:
-                        order_index[addr] = idx
-                        idx += 1
+    layout_info = parse_docs_layout(docs)
+    order_index = layout_info["order_index"]
+    space_name_by_id = layout_info["space_name_by_id"]
+    pane_meta_by_terminal = layout_info["pane_meta_by_terminal"]
+    all_tab_layouts = layout_info["tab_layouts"]
 
     live_terms = [
         t for t in raw.get("terminals", {}).values() if t.get("state") == "live"
@@ -224,6 +341,7 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
     unresolved = []
     matched_space_name: str | None = None
     matched_space_id: str | None = None
+    included_tab_ids: set[str] = set()
 
     for t in live_terms:
         addr = t.get("address", "")
@@ -237,8 +355,9 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
         app = status.get("app") or ""
         title = status.get("title") or ""
         where = labels.get("where") or ""
-        space_id = labels.get("herdr.space") or ""
-        space_name = space_name_by_id.get(space_id) or space_name_from_where(where)
+        pane_meta = pane_meta_by_terminal.get(addr) or {}
+        space_id = labels.get("herdr.space") or pane_meta.get("space_id") or ""
+        space_name = space_name_by_id.get(space_id) or pane_meta.get("space_name") or space_name_from_where(where)
 
         if space_filter:
             sf = space_filter.strip()
@@ -276,10 +395,18 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
             for k, v in labels.items()
             if k in ("where", "herdr.space", "herdr.tab", "herdr.pinned") and v
         }
+        tab_id = kept_labels.get("herdr.tab") or pane_meta.get("tab_id") or ""
+        if tab_id:
+            included_tab_ids.add(tab_id)
 
         entries.append(
             {
                 "address": addr,
+                "pane_id": pane_meta.get("pane_id") or "",
+                "pane_name": pane_meta.get("pane_name") or "",
+                "tab_name": pane_meta.get("tab_name") or "",
+                "split_path": pane_meta.get("split_path") or "",
+                "tab_pane_count": pane_meta.get("tab_pane_count") or 1,
                 "space": space_name,
                 "where": where,
                 "kind": kind,
@@ -291,6 +418,23 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
                 "labels": kept_labels,
             }
         )
+
+    # Ensure tab_pane_count reflects actual multi-pane tabs even if docs.json was missing/stale
+    tab_entry_counts: dict[str, int] = {}
+    for e in entries:
+        tid = (e.get("labels") or {}).get("herdr.tab")
+        if tid:
+            tab_entry_counts[tid] = tab_entry_counts.get(tid, 0) + 1
+    for e in entries:
+        tid = (e.get("labels") or {}).get("herdr.tab")
+        if tid:
+            e["tab_pane_count"] = max(e.get("tab_pane_count") or 1, tab_entry_counts.get(tid, 1))
+
+    filtered_tab_layouts = {
+        tid: layout
+        for tid, layout in all_tab_layouts.items()
+        if tid in included_tab_ids
+    }
 
     scope = "space" if space_filter else "full"
     snapshot = {
@@ -304,6 +448,7 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
         "agent_count": sum(1 for e in entries if e["kind"] in ("agy", "agent")),
         "cmd_count": sum(1 for e in entries if e["kind"] == "cmd"),
         "terminals": entries,
+        "tab_layouts": filtered_tab_layouts,
         "herdr_docs": docs if scope == "full" else None,
     }
     return snapshot, unresolved
@@ -311,7 +456,15 @@ def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, 
 
 def snapshot_fingerprint(snapshot: dict) -> str:
     stable = [
-        (e.get("where"), e.get("kind"), e.get("cwd"), e.get("restore_argv"))
+        (
+            e.get("where"),
+            e.get("pane_id"),
+            e.get("pane_name"),
+            e.get("split_path"),
+            e.get("kind"),
+            e.get("cwd"),
+            e.get("restore_argv"),
+        )
         for e in snapshot.get("terminals", [])
     ]
     return hashlib.sha256(json.dumps(stable, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -498,6 +651,11 @@ def cmd_list(args: argparse.Namespace) -> int:
             try:
                 d = json.loads(f.read_text(encoding="utf-8"))
                 terms = d.get("terminals", [])
+                tab_counts: dict[str, int] = {}
+                for t in terms:
+                    tid = (t.get("labels") or {}).get("herdr.tab", "")
+                    if tid:
+                        tab_counts[tid] = tab_counts.get(tid, 0) + 1
                 missing_vols = find_missing_volumes(terms)
                 items.append({
                     "name": f.stem,
@@ -513,6 +671,14 @@ def cmd_list(args: argparse.Namespace) -> int:
                     "terminals": [
                         {
                             "address": t.get("address", ""),
+                            "pane_id": t.get("pane_id", ""),
+                            "pane_name": t.get("pane_name", ""),
+                            "tab_name": t.get("tab_name", ""),
+                            "split_path": t.get("split_path", ""),
+                            "tab_pane_count": max(
+                                t.get("tab_pane_count") or 1,
+                                tab_counts.get((t.get("labels") or {}).get("herdr.tab", ""), 1),
+                            ),
                             "space": t.get("space") or space_name_from_where(t.get("where", "")),
                             "space_id": (t.get("labels") or {}).get("herdr.space", ""),
                             "where": t.get("where", ""),
@@ -600,14 +766,55 @@ def cmd_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def get_live_docs() -> dict | None:
+    if not DOCS_JSON.exists():
+        return None
+    try:
+        return json.loads(DOCS_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
 def get_live_terminals() -> list[dict]:
     if not TERMINALS_JSON.exists():
         return []
     try:
         raw = json.loads(TERMINALS_JSON.read_text(encoding="utf-8"))
-        return [t for t in raw.get("terminals", {}).values() if t.get("state") == "live"]
+        live = [t for t in raw.get("terminals", {}).values() if t.get("state") == "live"]
+        docs = get_live_docs()
+        if docs:
+            pane_meta = parse_docs_layout(docs)["pane_meta_by_terminal"]
+            for t in live:
+                addr = t.get("address", "")
+                if addr in pane_meta:
+                    t.setdefault("pane_id", pane_meta[addr].get("pane_id") or "")
+                    t.setdefault("pane_name", pane_meta[addr].get("pane_name") or "")
+        return live
     except Exception:
         return []
+
+
+def _live_term_key(t: dict) -> str:
+    return t.get("address") or t.get("pane_id") or str(id(t))
+
+
+def _live_term_cwd(t: dict) -> str:
+    fg = t.get("foreground") or {}
+    return fg.get("cwd") or t.get("last_cwd") or t.get("cwd") or ""
+
+
+def _live_term_kind(t: dict) -> str:
+    status = t.get("status") or {}
+    fg = t.get("foreground") or {}
+    fg_argv = fg.get("argv") or []
+    fg_name = fg.get("name") or ""
+    fg_bin = Path(fg_argv[0]).name if fg_argv else fg_name
+    app = status.get("app") or ""
+    if app == "antigravity" or fg_name == "agy" or fg_bin == "agy":
+        return "agy"
+    if fg_bin in ("zsh", "bash", "fish", "sh", ""):
+        return "shell"
+    return fg_bin
 
 
 def is_terminal_running_target(t: dict, kind: str, restore_argv: list[str]) -> bool:
@@ -625,26 +832,113 @@ def is_terminal_running_target(t: dict, kind: str, restore_argv: list[str]) -> b
     return False
 
 
-def find_matching_live(entry: dict, live_terms: list[dict]) -> dict | None:
-    tab_id = (entry.get("labels") or {}).get("herdr.tab")
-    if tab_id:
-        for t in live_terms:
-            if (t.get("labels") or {}).get("herdr.tab") == tab_id:
-                return t
+def find_matching_live(
+    entry: dict,
+    live_terms: list[dict],
+    used_live_ids: set[str] | None = None,
+    entry_tab_counts: dict[str, int] | None = None,
+    live_tab_counts: dict[str, int] | None = None,
+    reserved_live_ids: set[str] | None = None,
+) -> dict | None:
+    """
+    Match a snapshot entry to a live terminal without multi-pane collisions:
+      1. Exact terminal address
+      2. Exact pane_id
+      3. Fallback ONLY for single-pane tabs (or unambiguous tab_id + cwd + kind)
+    If used_live_ids is provided, already-consumed live terminals are skipped and
+    the matched terminal's key is added to used_live_ids.
+    """
+    used = used_live_ids if used_live_ids is not None else set()
+    reserved = reserved_live_ids or set()
+    candidates = [t for t in live_terms if _live_term_key(t) not in used]
+
+    # 1. Exact terminal address
     addr = entry.get("address")
     if addr:
-        for t in live_terms:
+        for t in candidates:
             if t.get("address") == addr:
+                if used_live_ids is not None:
+                    used_live_ids.add(_live_term_key(t))
                 return t
-    where = entry.get("where")
-    if where:
+
+    # 2. Exact pane_id
+    pane_id = entry.get("pane_id")
+    if pane_id:
+        for t in candidates:
+            if t.get("pane_id") == pane_id:
+                if used_live_ids is not None:
+                    used_live_ids.add(_live_term_key(t))
+                return t
+
+    # 3. Fallback: exclude live terminals reserved by other entries' exact address/pane_id
+    fallback_candidates = [t for t in candidates if _live_term_key(t) not in reserved]
+    tab_id = (entry.get("labels") or {}).get("herdr.tab")
+
+    if live_tab_counts is None:
+        live_tab_counts = {}
         for t in live_terms:
-            if (t.get("labels") or {}).get("where") == where:
-                return t
+            tid = (t.get("labels") or {}).get("herdr.tab")
+            if tid:
+                live_tab_counts[tid] = live_tab_counts.get(tid, 0) + 1
+
+    entry_tab_count = max(
+        entry.get("tab_pane_count") or 1,
+        (entry_tab_counts or {}).get(tab_id, 1) if tab_id else 1,
+    )
+    live_tab_count = live_tab_counts.get(tab_id, 0) if tab_id else 0
+
+    if tab_id:
+        tab_matches = [t for t in fallback_candidates if (t.get("labels") or {}).get("herdr.tab") == tab_id]
+        # 3a. Single-pane tab fallback
+        if entry_tab_count <= 1 and live_tab_count == 1 and len(tab_matches) == 1:
+            match = tab_matches[0]
+            if used_live_ids is not None:
+                used_live_ids.add(_live_term_key(match))
+            return match
+
+        # 3b. Unambiguous (herdr.tab + cwd + kind) fallback
+        e_cwd = entry.get("cwd") or ""
+        e_kind = entry.get("kind") or "shell"
+        if tab_matches and e_cwd:
+            narrowed = [
+                t
+                for t in tab_matches
+                if _live_term_cwd(t) == e_cwd
+                and (
+                    (e_kind == "shell" and _live_term_kind(t) == "shell")
+                    or (e_kind != "shell" and is_terminal_running_target(t, e_kind, entry.get("restore_argv") or []))
+                )
+            ]
+            if len(narrowed) == 1:
+                match = narrowed[0]
+                if used_live_ids is not None:
+                    used_live_ids.add(_live_term_key(match))
+                return match
+
+    # 3c. Single-pane `where` fallback
+    where = entry.get("where")
+    if where and entry_tab_count <= 1:
+        where_matches = [
+            t
+            for t in fallback_candidates
+            if (t.get("labels") or {}).get("where") == where
+            and live_tab_counts.get((t.get("labels") or {}).get("herdr.tab") or "", 1) <= 1
+        ]
+        if len(where_matches) == 1:
+            match = where_matches[0]
+            if used_live_ids is not None:
+                used_live_ids.add(_live_term_key(match))
+            return match
+
     return None
 
 
-def filter_entries(entries: list[dict], space_filter: str | None, tab_filter: str | None) -> list[dict]:
+def filter_entries(
+    entries: list[dict],
+    space_filter: str | None = None,
+    tab_filter: str | None = None,
+    pane_filter: str | None = None,
+) -> list[dict]:
     out = entries
     if space_filter:
         sf = space_filter.strip()
@@ -661,7 +955,311 @@ def filter_entries(entries: list[dict], space_filter: str | None, tab_filter: st
             or e.get("address") == tf
             or e.get("where") == tf
         ]
+    if pane_filter:
+        pf = pane_filter.strip()
+        out = [
+            e for e in out
+            if (e.get("pane_id") and e.get("pane_id") == pf)
+            or e.get("address") == pf
+        ]
     return out
+
+
+def _herdr_app_do(command: str, payload: dict, dry_run: bool = False, quiet: bool = False) -> tuple[bool, dict | None, str]:
+    """Run `herdr-app do <command> <json>` (or print in dry-run mode)."""
+    cmd = [HERDR_APP_BIN, "do", command, json.dumps(payload, ensure_ascii=False)]
+    if dry_run:
+        if not quiet:
+            print("[DRY-RUN HERDR-APP]", " ".join(shlex.quote(c) for c in cmd))
+        return True, {}, ""
+    if not Path(HERDR_APP_BIN).exists():
+        return False, None, f"{HERDR_APP_BIN} bulunamadı"
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except Exception as ex:
+        return False, None, str(ex)
+    stdout = (res.stdout or "").strip()
+    stderr = (res.stderr or "").strip()
+    data = None
+    if stdout:
+        try:
+            data = json.loads(stdout)
+        except Exception:
+            data = None
+    if res.returncode != 0:
+        err = (data.get("error") if isinstance(data, dict) else None) or stderr or stdout or f"exit {res.returncode}"
+        return False, data, err
+    return True, data if isinstance(data, dict) else {}, ""
+
+
+def _resolve_cwd(entry: dict, quiet: bool) -> str:
+    cwd = entry.get("cwd") or str(Path.home())
+    if not Path(cwd).exists():
+        if not quiet:
+            print(f"[UYARI] Klasör yok ({cwd}), $HOME kullanılacak: {entry.get('where', '')}")
+        return str(Path.home())
+    return cwd
+
+
+def _prune_split_tree(node: dict, entry_by_key: dict[str, dict]) -> dict | None:
+    """Keep only block nodes that correspond to selected entries, collapsing empty containers."""
+    ntype = node.get("type") or "block"
+    if ntype == "block":
+        entry = entry_by_key.get(node.get("terminal") or "") or entry_by_key.get(node.get("id") or "")
+        if entry is None:
+            return None
+        return {
+            "type": "block",
+            "id": node.get("id") or entry.get("pane_id") or "",
+            "name": node.get("name") or entry.get("pane_name") or "",
+            "terminal": node.get("terminal") or entry.get("address") or "",
+            "entry": entry,
+        }
+    pruned_children = []
+    for ch in node.get("children") or []:
+        p = _prune_split_tree(ch, entry_by_key)
+        if p is not None:
+            pruned_children.append(p)
+    if not pruned_children:
+        return None
+    if len(pruned_children) == 1:
+        return pruned_children[0]
+    return {
+        "type": ntype,
+        "id": node.get("id") or "",
+        "children": pruned_children,
+    }
+
+
+def _first_leaf(node: dict) -> dict:
+    if node.get("type") == "block":
+        return node
+    return _first_leaf(node["children"][0])
+
+
+def _find_parent_direction_in_tree(node: dict, target_addr: str, target_pane_id: str, parent_dir: str | None = None) -> str | None:
+    ntype = node.get("type") or "block"
+    if ntype == "block":
+        if (target_addr and node.get("terminal") == target_addr) or (target_pane_id and node.get("id") == target_pane_id):
+            return parent_dir
+        return None
+    direction = "right" if ntype == "row" else ("down" if ntype == "column" else parent_dir)
+    for ch in node.get("children") or []:
+        found = _find_parent_direction_in_tree(ch, target_addr, target_pane_id, direction)
+        if found is not None:
+            return found
+    return None
+
+
+def _lookup_pane_id_for_terminal(terminal_addr: str) -> str:
+    if not terminal_addr:
+        return ""
+    docs = get_live_docs()
+    if not docs:
+        return ""
+    meta = parse_docs_layout(docs)["pane_meta_by_terminal"].get(terminal_addr)
+    return (meta or {}).get("pane_id") or ""
+
+
+def _spawn_entry_via_hc_run(entry: dict, dry_run: bool, quiet: bool) -> tuple[bool, str]:
+    where = entry.get("where", "")
+    restore_argv = entry.get("restore_argv") or []
+    cwd = _resolve_cwd(entry, quiet)
+    cmd = [HERDR_BIN, "run", "--bg", "--keep", "--no-parent", "--cwd", cwd]
+    for k, v in (entry.get("labels") or {}).items():
+        cmd.extend(["--label", f"{k}={v}"])
+    if restore_argv:
+        cmd.append("--")
+        cmd.extend(restore_argv)
+
+    if dry_run:
+        if not quiet:
+            print("[DRY-RUN NEW]", " ".join(shlex.quote(c) for c in cmd))
+        return True, ""
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        if not quiet:
+            print(f"[YENİ BAŞLATILDI] {where} -> {' '.join(restore_argv or ['zsh'])}")
+        return True, ""
+    err = f"{where}: {res.stderr.strip()}"
+    if not quiet:
+        print(f"[HATA] {err}", file=sys.stderr)
+    return False, err
+
+
+def _restore_split_tab_from_scratch(
+    tab_entries: list[dict],
+    tab_layout: dict | None,
+    live_space_ids: set[str],
+    live_space_by_name: dict[str, str],
+    created_spaces: dict[str, str],
+    dry_run: bool,
+    quiet: bool,
+) -> tuple[int, list[dict], list[str]]:
+    """
+    Recreate a multi-pane tab from scratch via `herdr-app do` (space.new / tab.new +
+    recursive pane.split + pane.rename). Returns (started_count, fallback_entries, errors).
+    """
+    entry_by_key: dict[str, dict] = {}
+    for e in tab_entries:
+        if e.get("address"):
+            entry_by_key[e["address"]] = e
+        if e.get("pane_id"):
+            entry_by_key[e["pane_id"]] = e
+
+    tree = None
+    if tab_layout and isinstance(tab_layout.get("split_tree"), dict):
+        tree = _prune_split_tree(tab_layout["split_tree"], entry_by_key)
+    if tree is None:
+        tree = {
+            "type": "row",
+            "children": [
+                {
+                    "type": "block",
+                    "id": e.get("pane_id") or "",
+                    "name": e.get("pane_name") or "",
+                    "terminal": e.get("address") or "",
+                    "entry": e,
+                }
+                for e in tab_entries
+            ],
+        }
+
+    first_leaf = _first_leaf(tree)
+    first_entry = first_leaf["entry"]
+    first_cwd = _resolve_cwd(first_entry, quiet)
+    first_argv = first_entry.get("restore_argv") or []
+
+    space_id = (first_entry.get("labels") or {}).get("herdr.space") or (tab_layout or {}).get("space_id") or ""
+    space_name = first_entry.get("space") or (tab_layout or {}).get("space_name") or space_name_from_where(first_entry.get("where", ""))
+    tab_name = first_entry.get("tab_name") or (tab_layout or {}).get("tab_name") or ""
+    if not tab_name and " / " in (first_entry.get("where") or ""):
+        cand = first_entry["where"].split(" / ", 1)[1].strip()
+        if cand and not cand.isdigit():
+            tab_name = cand
+
+    target_space_id = ""
+    if space_id and space_id in live_space_ids:
+        target_space_id = space_id
+    elif space_name and space_name in live_space_by_name:
+        target_space_id = live_space_by_name[space_name]
+    elif space_id and space_id in created_spaces:
+        target_space_id = created_spaces[space_id]
+    elif space_name and space_name in created_spaces:
+        target_space_id = created_spaces[space_name]
+
+    synth_counter = [0]
+
+    def next_synth(prefix: str) -> str:
+        synth_counter[0] += 1
+        return f"<{prefix}-{synth_counter[0]}>"
+
+    if target_space_id:
+        payload: dict = {"space": target_space_id, "folder": first_cwd, "focus": False}
+        if tab_name:
+            payload["name"] = tab_name
+        if first_argv:
+            payload["argv"] = first_argv
+        ok, resp, err = _herdr_app_do("tab.new", payload, dry_run=dry_run, quiet=quiet)
+    else:
+        payload = {"folder": first_cwd, "focus": False}
+        if space_name:
+            payload["name"] = space_name
+        if tab_name:
+            payload["tab"] = tab_name
+        if first_argv:
+            payload["argv"] = first_argv
+        ok, resp, err = _herdr_app_do("space.new", payload, dry_run=dry_run, quiet=quiet)
+        if ok:
+            new_sp = (resp or {}).get("space") or (next_synth("new-space") if dry_run else "")
+            if new_sp:
+                if space_id:
+                    created_spaces[space_id] = new_sp
+                if space_name:
+                    created_spaces[space_name] = new_sp
+
+    if not ok:
+        return 0, list(tab_entries), []
+
+    root_term = (resp or {}).get("terminal") or (next_synth("new-term") if dry_run else "")
+    root_pane = (resp or {}).get("pane") or (next_synth("new-pane") if dry_run else _lookup_pane_id_for_terminal(root_term))
+    if not root_pane:
+        # Root terminal was created, but we couldn't resolve its pane ID; fallback remaining entries
+        remaining = [e for e in tab_entries if e is not first_entry]
+        return 1, remaining, []
+
+    started = 1
+    created_entries: set[int] = {id(first_entry)}
+    errors: list[str] = []
+
+    if first_leaf.get("name"):
+        _herdr_app_do("pane.rename", {"pane": root_pane, "name": first_leaf["name"]}, dry_run=dry_run, quiet=quiet)
+
+    def realize_node(node: dict, anchor_pane: str, anchor_cwd: str) -> bool:
+        nonlocal started
+        ntype = node.get("type") or "block"
+        if ntype == "block":
+            return True
+        direction = "right" if ntype == "row" else "down"
+        children = node.get("children") or []
+        if not children:
+            return True
+
+        child_anchors: list[tuple[str, str]] = [(anchor_pane, anchor_cwd)]
+        prev_pane = anchor_pane
+        prev_cwd = anchor_cwd
+
+        for ch in children[1:]:
+            leaf = _first_leaf(ch)
+            entry = leaf["entry"]
+            leaf_cwd = _resolve_cwd(entry, quiet)
+            leaf_argv = entry.get("restore_argv") or []
+
+            split_payload: dict = {"direction": direction, "pane": prev_pane}
+            need_send = leaf_cwd != prev_cwd
+            if leaf_argv and not need_send:
+                split_payload["argv"] = leaf_argv
+
+            ok_s, resp_s, err_s = _herdr_app_do("pane.split", split_payload, dry_run=dry_run, quiet=quiet)
+            if not ok_s:
+                errors.append(f"pane.split ({entry.get('where', '')}): {err_s}")
+                return False
+
+            new_term = (resp_s or {}).get("terminal") or (next_synth("new-term") if dry_run else "")
+            new_pane = (resp_s or {}).get("pane") or (next_synth("new-pane") if dry_run else _lookup_pane_id_for_terminal(new_term))
+            started += 1
+            created_entries.add(id(entry))
+
+            if need_send and new_term:
+                if leaf_argv:
+                    shell_cmd = f"cd {shlex.quote(leaf_cwd)} && " + " ".join(shlex.quote(a) for a in leaf_argv)
+                else:
+                    shell_cmd = f"cd {shlex.quote(leaf_cwd)}"
+                send_cmd = [HERDR_BIN, "send", new_term, shell_cmd]
+                if dry_run:
+                    if not quiet:
+                        print(f"[DRY-RUN SPLIT-SEND] {new_term} <- {shell_cmd}")
+                else:
+                    subprocess.run(send_cmd, capture_output=True, text=True)
+
+            if leaf.get("name") and new_pane:
+                _herdr_app_do("pane.rename", {"pane": new_pane, "name": leaf["name"]}, dry_run=dry_run, quiet=quiet)
+
+            child_anchors.append((new_pane, leaf_cwd))
+            prev_pane = new_pane
+            prev_cwd = leaf_cwd
+
+        for ch, (ch_pane, ch_cwd) in zip(children, child_anchors):
+            if not ch_pane:
+                continue
+            if not realize_node(ch, ch_pane, ch_cwd):
+                return False
+        return True
+
+    realize_node(tree, root_pane, first_cwd)
+    fallback_entries = [e for e in tab_entries if id(e) not in created_entries]
+    return started, fallback_entries, errors
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -676,7 +1274,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return 1
 
     d = json.loads(path.read_text(encoding="utf-8"))
-    entries = filter_entries(d.get("terminals", []), args.space, args.tab)
+    all_entries = d.get("terminals", [])
+    pane_filter = getattr(args, "pane", None)
+    entries = filter_entries(all_entries, args.space, args.tab, pane_filter)
 
     missing_vols = find_missing_volumes(entries)
     if missing_vols and not args.allow_missing_volumes and not args.dry_run:
@@ -693,25 +1293,102 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return 2
 
     live_terms = [] if args.force else get_live_terminals()
+    live_docs = None if args.force else get_live_docs()
+    live_layout = parse_docs_layout(live_docs)
+    live_space_ids = set(live_layout["space_name_by_id"].keys())
+    live_space_by_name = dict(live_layout["space_id_by_name"])
+    tab_layouts = d.get("tab_layouts") or {}
+
+    # Count entries per tab across the full snapshot so multi-pane tabs are always recognized
+    entry_tab_counts: dict[str, int] = {}
+    for e in all_entries:
+        tid = (e.get("labels") or {}).get("herdr.tab")
+        if tid:
+            entry_tab_counts[tid] = entry_tab_counts.get(tid, 0) + 1
+
+    live_tab_counts: dict[str, int] = {}
+    live_panes_by_tab: dict[str, list[dict]] = {}
+    for t in live_terms:
+        tid = (t.get("labels") or {}).get("herdr.tab")
+        if tid:
+            live_tab_counts[tid] = live_tab_counts.get(tid, 0) + 1
+            live_panes_by_tab.setdefault(tid, []).append(t)
+
+    # Pass 1: reserve exact address/pane_id matches across all snapshot entries
+    used_live_ids: set[str] = set()
+    reserved_live_ids: set[str] = set()
+    matched_by_entry: dict[int, dict | None] = {}
+
+    if not args.force:
+        for e in all_entries:
+            addr = e.get("address")
+            pid = e.get("pane_id")
+            for t in live_terms:
+                if (addr and t.get("address") == addr) or (pid and t.get("pane_id") == pid):
+                    reserved_live_ids.add(_live_term_key(t))
+
+        # Match exact address / pane_id first for selected entries
+        for e in entries:
+            addr = e.get("address")
+            pid = e.get("pane_id")
+            m = None
+            if addr:
+                for t in live_terms:
+                    if _live_term_key(t) not in used_live_ids and t.get("address") == addr:
+                        m = t
+                        break
+            if m is None and pid:
+                for t in live_terms:
+                    if _live_term_key(t) not in used_live_ids and t.get("pane_id") == pid:
+                        m = t
+                        break
+            if m is not None:
+                used_live_ids.add(_live_term_key(m))
+                matched_by_entry[id(e)] = m
+
+        # Pass 2: safe fallback for remaining entries
+        for e in entries:
+            if id(e) in matched_by_entry:
+                continue
+            matched_by_entry[id(e)] = find_matching_live(
+                e,
+                live_terms,
+                used_live_ids=used_live_ids,
+                entry_tab_counts=entry_tab_counts,
+                live_tab_counts=live_tab_counts,
+                reserved_live_ids=reserved_live_ids,
+            )
 
     resumed_in_place = 0
     started_new = 0
     skipped = 0
-    errors = []
+    errors: list[str] = []
+    created_spaces: dict[str, str] = {}
 
-    for e in entries:
-        where = e.get("where", "")
-        kind = e.get("kind", "shell")
-        restore_argv = e.get("restore_argv") or []
-        cwd = e.get("cwd") or str(Path.home())
-        if not Path(cwd).exists():
-            if not args.json:
-                print(f"[UYARI] Klasör yok ({cwd}), $HOME kullanılacak: {where}")
-            cwd = str(Path.home())
+    # Group selected entries by tab_id in snapshot order
+    tab_groups: list[tuple[str, list[dict]]] = []
+    tab_group_map: dict[str, list[dict]] = {}
+    for idx, e in enumerate(entries):
+        tid = (e.get("labels") or {}).get("herdr.tab") or f"__notab_{idx}"
+        if tid not in tab_group_map:
+            grp: list[dict] = []
+            tab_group_map[tid] = grp
+            tab_groups.append((tid, grp))
+        tab_group_map[tid].append(e)
 
-        match = None if args.force else find_matching_live(e, live_terms)
+    for tid, grp in tab_groups:
+        is_multi_pane = len(grp) > 1 or entry_tab_counts.get(tid, 1) > 1
+        unmatched = [e for e in grp if matched_by_entry.get(id(e)) is None]
+        matched = [e for e in grp if matched_by_entry.get(id(e)) is not None]
 
-        if match is not None:
+        # 1. Resume matched live panes in-place
+        for e in matched:
+            match = matched_by_entry[id(e)]
+            assert match is not None
+            where = e.get("where", "")
+            kind = e.get("kind", "shell")
+            restore_argv = e.get("restore_argv") or []
+            cwd = _resolve_cwd(e, args.json)
             m_addr = match.get("address", "")
             m_where = (match.get("labels") or {}).get("where") or where
             if kind in ("agy", "agent", "cmd") and restore_argv:
@@ -741,30 +1418,95 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 if not args.json:
                     print(f"[ATLANDI - shell zaten açık] {m_addr} ({m_where})")
                 skipped += 1
+
+        if not unmatched:
             continue
 
-        cmd = [HERDR_BIN, "run", "--bg", "--keep", "--no-parent", "--cwd", cwd]
-        for k, v in (e.get("labels") or {}).items():
-            cmd.extend(["--label", f"{k}={v}"])
-        if restore_argv:
-            cmd.append("--")
-            cmd.extend(restore_argv)
+        # 2. Multi-pane tab from scratch (no live panes in this tab)
+        live_in_tab = live_panes_by_tab.get(tid, []) if not args.force else []
+        if is_multi_pane and len(unmatched) > 1 and not live_in_tab:
+            s_count, fallback_entries, s_errs = _restore_split_tab_from_scratch(
+                unmatched,
+                tab_layouts.get(tid),
+                live_space_ids,
+                live_space_by_name,
+                created_spaces,
+                dry_run=args.dry_run,
+                quiet=args.json,
+            )
+            started_new += s_count
+            errors.extend(s_errs)
+            for fe in fallback_entries:
+                ok_f, err_f = _spawn_entry_via_hc_run(fe, dry_run=args.dry_run, quiet=args.json)
+                if ok_f:
+                    started_new += 1
+                elif err_f:
+                    errors.append(err_f)
+            continue
 
-        if args.dry_run:
-            if not args.json:
-                print("[DRY-RUN NEW]", " ".join(shlex.quote(c) for c in cmd))
-            started_new += 1
-        else:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode == 0:
-                if not args.json:
-                    print(f"[YENİ BAŞLATILDI] {where} -> {' '.join(restore_argv or ['zsh'])}")
+        # 3. Missing pane(s) in an existing live split tab -> pane.split off a live anchor pane
+        if is_multi_pane and live_in_tab:
+            anchor_term = live_in_tab[-1]
+            anchor_pane = anchor_term.get("pane_id") or _lookup_pane_id_for_terminal(anchor_term.get("address", ""))
+            anchor_cwd = _live_term_cwd(anchor_term)
+            tab_tree = (tab_layouts.get(tid) or {}).get("split_tree")
+            for idx_u, e in enumerate(unmatched):
+                if anchor_pane:
+                    direction = (
+                        _find_parent_direction_in_tree(tab_tree, e.get("address", ""), e.get("pane_id", ""))
+                        if isinstance(tab_tree, dict)
+                        else None
+                    ) or "right"
+                    cwd = _resolve_cwd(e, args.json)
+                    restore_argv = e.get("restore_argv") or []
+                    need_send = bool(anchor_cwd) and cwd != anchor_cwd
+                    split_payload: dict = {"direction": direction, "pane": anchor_pane}
+                    if restore_argv and not need_send:
+                        split_payload["argv"] = restore_argv
+                    ok_s, resp_s, _ = _herdr_app_do("pane.split", split_payload, dry_run=args.dry_run, quiet=args.json)
+                    if ok_s:
+                        started_new += 1
+                        new_term = (resp_s or {}).get("terminal") or (f"<new-term-{idx_u + 1}>" if args.dry_run else "")
+                        new_pane = (resp_s or {}).get("pane") or (
+                            f"<new-pane-{idx_u + 1}>" if args.dry_run else _lookup_pane_id_for_terminal(new_term)
+                        )
+                        if need_send and new_term:
+                            shell_cmd = (
+                                f"cd {shlex.quote(cwd)} && " + " ".join(shlex.quote(a) for a in restore_argv)
+                                if restore_argv
+                                else f"cd {shlex.quote(cwd)}"
+                            )
+                            if args.dry_run:
+                                if not args.json:
+                                    print(f"[DRY-RUN SPLIT-SEND] {new_term} <- {shell_cmd}")
+                            else:
+                                subprocess.run([HERDR_BIN, "send", new_term, shell_cmd], capture_output=True, text=True)
+                        if e.get("pane_name") and new_pane:
+                            _herdr_app_do(
+                                "pane.rename",
+                                {"pane": new_pane, "name": e["pane_name"]},
+                                dry_run=args.dry_run,
+                                quiet=args.json,
+                            )
+                        if new_pane:
+                            anchor_pane = new_pane
+                            anchor_cwd = cwd
+                        continue
+
+                ok_f, err_f = _spawn_entry_via_hc_run(e, dry_run=args.dry_run, quiet=args.json)
+                if ok_f:
+                    started_new += 1
+                elif err_f:
+                    errors.append(err_f)
+            continue
+
+        # 4. Single-pane tab from scratch -> herdr-core run
+        for e in unmatched:
+            ok_f, err_f = _spawn_entry_via_hc_run(e, dry_run=args.dry_run, quiet=args.json)
+            if ok_f:
                 started_new += 1
-            else:
-                err = f"{where}: {res.stderr.strip()}"
-                errors.append(err)
-                if not args.json:
-                    print(f"[HATA] {err}", file=sys.stderr)
+            elif err_f:
+                errors.append(err_f)
 
     if args.json:
         print(json.dumps({
@@ -820,6 +1562,7 @@ def main() -> int:
     p_restore.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
     p_restore.add_argument("--space", default=None, help="Yalnızca belirtilen space'i geri yükle")
     p_restore.add_argument("--tab", default=None, help="Yalnızca belirtilen sekmeyi (tab_id / address / where) geri yükle")
+    p_restore.add_argument("--pane", default=None, help="Yalnızca belirtilen pane'i (pane_id / address) geri yükle")
     p_restore.add_argument("--dry-run", action="store_true", help="Başlatmadan çalıştırılacak komutları göster")
     p_restore.add_argument("--force", action="store_true", help="Aynı konumda açık terminal olsa bile yeniden başlat")
     p_restore.add_argument("--allow-missing-volumes", action="store_true", help="Harici disk (/Volumes/...) bağlı olmasa da $HOME'da başlat")

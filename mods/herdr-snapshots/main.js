@@ -46,12 +46,11 @@ function groupBySpace(list) {
   return groups;
 }
 
-function getTermLiveState(term, livePanes) {
-  const p =
-    (term.tab_id && livePanes.find((x) => x.tab === term.tab_id)) ||
-    (term.address && livePanes.find((x) => x.terminal === term.address)) ||
-    null;
+function paneLiveKey(p) {
+  return p.terminal || p.pane || "";
+}
 
+function getTermLiveStateFromPane(term, p) {
   if (!p) return "missing";
   if (term.kind === "shell") return "running";
   if (term.kind === "agy") {
@@ -62,17 +61,98 @@ function getTermLiveState(term, livePanes) {
   return !p.program?.shell ? "running" : "ready";
 }
 
-function summarizeSnapshotLive(snap, livePanes) {
+function paneMatchesKind(term, p) {
+  if (term.kind === "shell") return Boolean(p.program?.shell);
+  if (term.kind === "agy") {
+    return p.app === "antigravity" || p.program?.key === "antigravity" || p.program?.key === "agy";
+  }
+  return !p.program?.shell;
+}
+
+function resolveSnapshotLiveStates(snap, livePanes) {
+  const terms = snap.terminals || [];
+  const panesList = livePanes || [];
+  const snapTabCounts = new Map();
+  for (const term of terms) {
+    if (term.tab_id) {
+      snapTabCounts.set(term.tab_id, (snapTabCounts.get(term.tab_id) || 0) + 1);
+    }
+  }
+  const liveTabCounts = new Map();
+  for (const p of panesList) {
+    if (p.tab) {
+      liveTabCounts.set(p.tab, (liveTabCounts.get(p.tab) || 0) + 1);
+    }
+  }
+
+  const usedLiveIds = new Set();
+  const reservedLiveIds = new Set();
+  for (const term of terms) {
+    for (const p of panesList) {
+      if ((term.address && p.terminal === term.address) || (term.pane_id && p.pane === term.pane_id)) {
+        reservedLiveIds.add(paneLiveKey(p));
+      }
+    }
+  }
+
+  const matchedPaneByTerm = new Map();
+
+  // Pass 1: exact terminal address, then exact pane_id
+  for (const term of terms) {
+    let p = null;
+    if (term.address) {
+      p = panesList.find((x) => !usedLiveIds.has(paneLiveKey(x)) && x.terminal === term.address) || null;
+    }
+    if (!p && term.pane_id) {
+      p = panesList.find((x) => !usedLiveIds.has(paneLiveKey(x)) && x.pane === term.pane_id) || null;
+    }
+    if (p) {
+      usedLiveIds.add(paneLiveKey(p));
+      matchedPaneByTerm.set(term, p);
+    }
+  }
+
+  // Pass 2: safe fallback for single-pane tabs or unambiguous (tab_id + cwd + kind)
+  for (const term of terms) {
+    if (matchedPaneByTerm.has(term)) continue;
+    let p = null;
+    if (term.tab_id) {
+      const tabCandidates = panesList.filter(
+        (x) => !usedLiveIds.has(paneLiveKey(x)) && !reservedLiveIds.has(paneLiveKey(x)) && x.tab === term.tab_id,
+      );
+      const entryTabCount = Math.max(term.tab_pane_count || 1, snapTabCounts.get(term.tab_id) || 1);
+      const liveTabCount = liveTabCounts.get(term.tab_id) || 0;
+      if (entryTabCount <= 1 && liveTabCount === 1 && tabCandidates.length === 1) {
+        p = tabCandidates[0];
+      } else if (tabCandidates.length > 0 && term.cwd) {
+        const narrowed = tabCandidates.filter((x) => x.cwd === term.cwd && paneMatchesKind(term, x));
+        if (narrowed.length === 1) {
+          p = narrowed[0];
+        }
+      }
+    }
+    if (p) {
+      usedLiveIds.add(paneLiveKey(p));
+      matchedPaneByTerm.set(term, p);
+    }
+  }
+
+  const statesByTerm = new Map();
   let running = 0;
   let ready = 0;
   let missing = 0;
-  for (const term of snap.terminals || []) {
-    const st = getTermLiveState(term, livePanes);
+  for (const term of terms) {
+    const st = getTermLiveStateFromPane(term, matchedPaneByTerm.get(term) || null);
+    statesByTerm.set(term, st);
     if (st === "running") running++;
     else if (st === "ready") ready++;
     else missing++;
   }
-  return { running, ready, missing, actionable: ready + missing };
+  return { statesByTerm, snapTabCounts, running, ready, missing, actionable: ready + missing };
+}
+
+function summarizeSnapshotLive(snap, livePanes) {
+  return resolveSnapshotLiveStates(snap, livePanes);
 }
 
 export default class HerdrSnapshots extends View {
@@ -207,11 +287,11 @@ export default class HerdrSnapshots extends View {
 
   restoreSnapshot(name, opts, cx) {
     if (this.busy) return;
-    const { space = null, tab = null, allowMissingVolumes = false } = opts || {};
+    const { space = null, tab = null, pane = null, allowMissingVolumes = false } = opts || {};
     this.busy = true;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null;
-    const scopeLabel = tab ? "tab" : (space ? `space '${space}'` : `'${name}'`);
+    const scopeLabel = pane ? "pane" : (tab ? "tab" : (space ? `space '${space}'` : `'${name}'`));
     this.status = `Restoring ${scopeLabel}…`;
     this.error = "";
     cx.notify();
@@ -219,6 +299,7 @@ export default class HerdrSnapshots extends View {
     const argv = ["restore", name, "--json"];
     if (space) argv.push("--space", space);
     if (tab) argv.push("--tab", tab);
+    if (pane) argv.push("--pane", pane);
     if (allowMissingVolumes) argv.push("--allow-missing-volumes");
 
     cx.spawn(async (cx) => {
@@ -228,7 +309,7 @@ export default class HerdrSnapshots extends View {
         if (info.blocked_by_missing_volumes) {
           this.pendingVolumeRestore = {
             name,
-            opts: { space, tab },
+            opts: { space, tab, pane },
             missingVolumes: info.missing_volumes || [],
           };
           this.status = "";
@@ -739,7 +820,7 @@ export default class HerdrSnapshots extends View {
                           .children(
                             groups.map((grp, gIdx) => {
                               const grpActionable = grp.items.filter(
-                                (it) => getTermLiveState(it, livePanes) !== "running",
+                                (it) => (live.statesByTerm.get(it) || "missing") !== "running",
                               ).length;
                               return v_flex()
                                 .id(`snap-grp-${snap.name}-${gIdx}`)
@@ -774,9 +855,16 @@ export default class HerdrSnapshots extends View {
                                 )
                                 .children(
                                   grp.items.map((term, idx) => {
-                                    const tabKey = term.tab_id || term.address || term.where;
-                                    const liveSt = getTermLiveState(term, livePanes);
+                                    const paneKey = term.pane_id || term.address || "";
+                                    const tabKey = term.tab_id || term.where;
+                                    const liveSt = live.statesByTerm.get(term) || "missing";
                                     const isRunning = liveSt === "running";
+                                    const isSplit =
+                                      (term.tab_pane_count || 1) > 1 ||
+                                      (term.tab_id && (live.snapTabCounts.get(term.tab_id) || 1) > 1);
+                                    const rowLocation = term.pane_name
+                                      ? `${term.where || term.address} · ${term.pane_name}`
+                                      : (term.where || term.address);
                                     const statusLabel = liveSt === "running" ? "running" : (liveSt === "ready" ? "ready" : "new");
                                     const statusColor = liveSt === "running" ? t.dim : (liveSt === "ready" ? t.working : t.accent);
                                     const kindColor = isRunning
@@ -806,11 +894,23 @@ export default class HerdrSnapshots extends View {
                                           .min_w(0)
                                           .flex_1()
                                           .child(div().w(38).text_color(kindColor).child(term.kind))
+                                          .when(Boolean(isSplit), (el) =>
+                                            el.child(
+                                              div()
+                                                .px(4)
+                                                .py(1)
+                                                .rounded(3)
+                                                .bg(t.raised)
+                                                .text_size(9.5)
+                                                .text_color(t.muted)
+                                                .child("split"),
+                                            ),
+                                          )
                                           .child(
                                             div()
                                               .truncate()
                                               .text_color(isRunning ? t.dim : t.foreground)
-                                              .child(term.where || term.address),
+                                              .child(rowLocation),
                                           )
                                           .child(
                                             div()
@@ -841,7 +941,11 @@ export default class HerdrSnapshots extends View {
                                               .cursor_pointer()
                                               .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
                                               .on_click((_e, cx) =>
-                                                this.restoreSnapshot(snap.name, { tab: tabKey }, cx),
+                                                this.restoreSnapshot(
+                                                  snap.name,
+                                                  paneKey ? { pane: paneKey } : { tab: tabKey },
+                                                  cx,
+                                                ),
                                               )
                                               .child("▶"),
                                           ),
