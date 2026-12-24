@@ -1,6 +1,7 @@
 .DS_Store
 *.pyc
 __pycache__/
-mod/*.d.ts
-mod/jsconfig.json
+mods/herdr-snapshots/*.d.ts
+mods/herdr-snapshots/jsconfig.json
+
 

@@ -9,11 +9,11 @@ mkdir -p "$HOME/.local/bin" "$HOME/.config/herdr-app/mods"
 chmod +x "$REPO_DIR/bin/hc-snapshot"
 
 ln -sfn "$REPO_DIR/bin/hc-snapshot" "$BIN_TARGET"
-ln -sfn "$REPO_DIR/mod" "$MOD_TARGET"
+ln -sfn "$REPO_DIR/mods/herdr-snapshots" "$MOD_TARGET"
 
 echo "Installed:"
 echo "  CLI -> $BIN_TARGET -> $REPO_DIR/bin/hc-snapshot"
-echo "  Mod -> $MOD_TARGET -> $REPO_DIR/mod"
+echo "  Mod -> $MOD_TARGET -> $REPO_DIR/mods/herdr-snapshots"
 echo ""
 echo "Open in Herdr via Command Palette (Cmd+Shift+P -> 'Herdr Snapshots')"
 echo "or bind a key in ~/.config/herdr-app/keys.json, e.g.:"

@@ -11,7 +11,7 @@ Save, hibernate, and restore full or space-scoped Herdr layouts with exact **Ant
 ## Agent Install Instructions
 1. Read `~/.config/herdr-app/AGENTS.md`.
 2. Clone or copy this repository to a local folder (for example `~/Developer/herdr-snapshots`).
-3. Run `./install.sh` to symlink `bin/hc-snapshot` → `~/.local/bin/hc-snapshot` and `mod/` → `~/.config/herdr-app/mods/herdr-snapshots`.
+3. Run `./install.sh` to symlink `bin/hc-snapshot` → `~/.local/bin/hc-snapshot` and `mods/herdr-snapshots/` → `~/.config/herdr-app/mods/herdr-snapshots`.
 4. Add `"cmd-shift-s": "mod.open:herdr-snapshots"` under `"global"` in `~/.config/herdr-app/keys.json` (if not already bound).
 5. Verify with:
    ```sh

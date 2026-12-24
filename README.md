@@ -2,6 +2,8 @@
 
 Herdr Desktop App (`Herdr.app`) mod and `hc-snapshot` CLI for saving, hibernating, and restoring full or space-scoped Herdr layouts with exact **Antigravity (`agy`)** conversation IDs — even when multiple `agy` sessions share the same working directory.
 
+![Herdr Snapshots Preview](./preview.png)
+
 ## Features
 - **Exact `agy` Conversation Matching:** Resolves each `agy` tab's UUID from `argv` or `status.title` and restores with `agy -r <UUID>` (never collides with `agy --c` in shared folders).
 - **Zero-Latency Live Summary:** Computes live pane state directly from Herdr's in-memory `panes()` — cards show **`Restore (N)`** or **`All running`**, and Details dim already-running tabs while highlighting `ready` / `new` tabs.
