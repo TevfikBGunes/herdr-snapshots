@@ -1,0 +1,15 @@
+{
+  "place": "none",
+  "overlay": {
+    "width": 580,
+    "height": 480
+  },
+  "palette": [
+    {
+      "title": "AGY Snapshots",
+      "command": "mod.open",
+      "args": { "name": "agy-snapshot" },
+      "words": "snapshot restore save agy antigravity layout session"
+    }
+  ]
+}

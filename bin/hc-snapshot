@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""
+hc-snapshot: Save and restore Herdr (herdr-core) terminal layouts,
+including exact Antigravity (agy) conversation IDs even when multiple
+agy sessions share the same working directory.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERDR_BIN = os.environ.get("HERDR_CORE_BIN", str(Path.home() / ".local/bin/herdr-core"))
+HERDR_STATE_DIR = Path.home() / ".local/state/herdr-core/default"
+TERMINALS_JSON = HERDR_STATE_DIR / "terminals.json"
+DOCS_JSON = HERDR_STATE_DIR / "docs.json"
+SNAPSHOT_DIR = Path.home() / ".config/herdr-snapshots"
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_name(name: str) -> str:
+    name = name.strip()
+    if not name or not SAFE_NAME_RE.fullmatch(name) or name in (".", ".."):
+        raise ValueError(f"Geçersiz snapshot adı: {name!r} (sadece harf, rakam, ., _, -)")
+    return name
+
+
+def extract_uuid_from_argv(argv: list[str]) -> str | None:
+    for i, arg in enumerate(argv):
+        if arg.startswith("--conversation=") or arg.startswith("--resume="):
+            m = UUID_RE.search(arg)
+            if m:
+                return m.group(0)
+        if arg in ("-r", "--conversation", "--resume") and i + 1 < len(argv):
+            m = UUID_RE.fullmatch(argv[i + 1].strip())
+            if m:
+                return m.group(0)
+    return None
+
+
+def fetch_agy_conversations() -> list[dict]:
+    """Return list of {id, title} ordered most-recent first."""
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if ls_addr and csrf:
+        try:
+            url = f"http://{ls_addr}/product.v1.ConversationService/ListConversations"
+            payload = json.dumps({"pageSize": 100, "includeArchived": False}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": 1,
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            convs = []
+            for c in data.get("conversations", []):
+                title = (c.get("annotations") or {}).get("title") or (c.get("state") or {}).get("summary") or ""
+                convs.append({"id": c.get("id", ""), "title": title.strip()})
+            if convs:
+                return convs
+        except Exception:
+            pass
+
+    # Fallback: parse `agy conversations list --limit 0 --sort age`
+    try:
+        out = subprocess.check_output(
+            ["agy", "conversations", "list", "--limit", "0", "--sort", "age"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        convs = []
+        for line in out.splitlines():
+            m = re.match(
+                r"^([0-9a-fA-F-]{36})\s+\S+\s+\S+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+\S+\s+(.*)$",
+                line.strip(),
+            )
+            if m:
+                cid, title = m.group(1), m.group(2).strip()
+                if title == "(untitled)":
+                    title = ""
+                convs.append({"id": cid, "title": title})
+        return convs
+    except Exception:
+        return []
+
+
+def resolve_conversation_id(argv: list[str], title: str, convs: list[dict]) -> tuple[str | None, str]:
+    direct = extract_uuid_from_argv(argv)
+    if direct:
+        return direct, "argv"
+    if title:
+        t_norm = title.strip()
+        for c in convs:
+            if c["title"] == t_norm and c["id"]:
+                return c["id"], "title"
+        t_low = t_norm.lower()
+        for c in convs:
+            if c["title"].lower() == t_low and c["id"]:
+                return c["id"], "title-ci"
+    return None, "unresolved"
+
+
+def cmd_save(args: argparse.Namespace) -> int:
+    try:
+        name = validate_name(args.name)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+    if not TERMINALS_JSON.exists():
+        print(f"Hata: {TERMINALS_JSON} bulunamadı.", file=sys.stderr)
+        return 1
+
+    raw = json.loads(TERMINALS_JSON.read_text(encoding="utf-8"))
+    docs = json.loads(DOCS_JSON.read_text(encoding="utf-8")) if DOCS_JSON.exists() else None
+    convs = fetch_agy_conversations()
+
+    order_index: dict[str, int] = {}
+    if docs:
+        idx = 0
+        for sp in docs.get("herdr-app", {}).get("value", {}).get("spaces", []):
+            for tb in sp.get("tabs", []):
+                for ch in tb.get("root", {}).get("children", []):
+                    addr = (ch.get("content") or {}).get("terminal")
+                    if addr:
+                        order_index[addr] = idx
+                        idx += 1
+
+    live_terms = [
+        t for t in raw.get("terminals", {}).values() if t.get("state") == "live"
+    ]
+    live_terms.sort(key=lambda t: (order_index.get(t.get("address", ""), 9999), t.get("created_ms", 0)))
+
+    entries = []
+    unresolved = []
+    for t in live_terms:
+        addr = t.get("address", "")
+        labels = t.get("labels") or {}
+        fg = t.get("foreground") or {}
+        fg_argv = fg.get("argv") or []
+        fg_name = fg.get("name") or ""
+        cwd = fg.get("cwd") or t.get("last_cwd") or t.get("cwd") or str(Path.home())
+        status = t.get("status") or {}
+        app = status.get("app") or ""
+        title = status.get("title") or ""
+        where = labels.get("where") or ""
+
+        is_agy = app == "antigravity" or fg_name == "agy" or (fg_argv and Path(fg_argv[0]).name == "agy")
+        if is_agy:
+            cid, source = resolve_conversation_id(fg_argv, title, convs)
+            if cid:
+                restore_argv = ["agy", "-r", cid]
+            else:
+                restore_argv = ["agy", "--c"]
+                unresolved.append((addr, where, title))
+            kind = "agy"
+        else:
+            cid, source = None, ""
+            restore_argv = []
+            kind = "shell"
+
+        kept_labels = {
+            k: v
+            for k, v in labels.items()
+            if k in ("where", "herdr.space", "herdr.tab", "herdr.pinned") and v
+        }
+
+        entries.append(
+            {
+                "address": addr,
+                "where": where,
+                "kind": kind,
+                "cwd": cwd,
+                "conversation_id": cid,
+                "conversation_title": title,
+                "id_source": source,
+                "restore_argv": restore_argv,
+                "labels": kept_labels,
+            }
+        )
+
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = SNAPSHOT_DIR / f"{name}.json"
+    snapshot = {
+        "name": name,
+        "saved_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "count": len(entries),
+        "agy_count": sum(1 for e in entries if e["kind"] == "agy"),
+        "terminals": entries,
+        "herdr_docs": docs,
+    }
+    out_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps({
+            "name": name,
+            "path": str(out_path),
+            "saved_at": snapshot["saved_at"],
+            "count": snapshot["count"],
+            "agy_count": snapshot["agy_count"],
+            "unresolved": len(unresolved),
+        }, ensure_ascii=False))
+        return 0
+
+    print(f"Snapshot kaydedildi: {out_path} ({len(entries)} terminal)\n")
+    print(f"{'ID':<5} {'TÜR':<6} {'KONUM (WHERE)':<36} {'CONVERSATION / DETAY'}")
+    print("-" * 92)
+    for e in entries:
+        detail = f"{e['conversation_id']}  ({e['conversation_title'] or e['id_source']})" if e["conversation_id"] else e["cwd"]
+        print(f"{e['address']:<5} {e['kind']:<6} {e['where']:<36} {detail}")
+
+    if unresolved:
+        print("\nUyarı: UUID eşleştirilemeyen agy sekmeleri (--c fallback kullanıldı):")
+        for addr, where, title in unresolved:
+            print(f"  - {addr} ({where}): title={title!r}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    items = []
+    if SNAPSHOT_DIR.exists():
+        for f in sorted(SNAPSHOT_DIR.glob("*.json")):
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+                terms = d.get("terminals", [])
+                items.append({
+                    "name": f.stem,
+                    "saved_at": d.get("saved_at", ""),
+                    "count": d.get("count", len(terms)),
+                    "agy_count": d.get("agy_count", sum(1 for t in terms if t.get("kind") == "agy")),
+                    "terminals": [
+                        {
+                            "address": t.get("address", ""),
+                            "where": t.get("where", ""),
+                            "kind": t.get("kind", "shell"),
+                            "cwd": t.get("cwd", ""),
+                            "conversation_id": t.get("conversation_id"),
+                            "conversation_title": t.get("conversation_title", ""),
+                        }
+                        for t in terms
+                    ],
+                })
+            except Exception:
+                items.append({"name": f.stem, "saved_at": "", "count": 0, "agy_count": 0, "terminals": []})
+
+    if args.json:
+        print(json.dumps({"snapshots": items}, ensure_ascii=False))
+        return 0
+
+    if not items:
+        print("Henüz kayıtlı snapshot yok.")
+        return 0
+    print(f"{'AD':<20} {'TERMİNAL':<10} {'AGY':<6} {'TARİH'}")
+    print("-" * 66)
+    for it in items:
+        print(f"{it['name']:<20} {it['count']:<10} {it['agy_count']:<6} {it['saved_at']}")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    try:
+        name = validate_name(args.name)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    path = SNAPSHOT_DIR / f"{name}.json"
+    if not path.exists():
+        print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
+        return 1
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if args.json:
+        print(json.dumps(d, ensure_ascii=False))
+        return 0
+    print(f"Snapshot: {d.get('name')} | Tarih: {d.get('saved_at')} | Terminal: {d.get('count')}\n")
+    print(f"{'TÜR':<6} {'KONUM (WHERE)':<36} {'KOMUT / CWD'}")
+    print("-" * 95)
+    for e in d.get("terminals", []):
+        cmd_str = " ".join(e["restore_argv"]) if e.get("restore_argv") else "(zsh)"
+        print(f"{e['kind']:<6} {e['where']:<36} {cmd_str}  @ {e['cwd']}")
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    try:
+        name = validate_name(args.name)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    path = SNAPSHOT_DIR / f"{name}.json"
+    if not path.exists():
+        print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
+        return 1
+    path.unlink()
+    if args.json:
+        print(json.dumps({"deleted": name}))
+    else:
+        print(f"Silindi: {name}")
+    return 0
+
+
+def get_live_terminals() -> list[dict]:
+    if not TERMINALS_JSON.exists():
+        return []
+    try:
+        raw = json.loads(TERMINALS_JSON.read_text(encoding="utf-8"))
+        return [t for t in raw.get("terminals", {}).values() if t.get("state") == "live"]
+    except Exception:
+        return []
+
+
+def is_terminal_running_agy(t: dict) -> bool:
+    status = t.get("status") or {}
+    fg = t.get("foreground") or {}
+    fg_argv = fg.get("argv") or []
+    fg_name = fg.get("name") or ""
+    return (
+        status.get("app") == "antigravity"
+        or fg_name == "agy"
+        or (bool(fg_argv) and Path(fg_argv[0]).name == "agy")
+    )
+
+
+def find_matching_live(entry: dict, live_terms: list[dict]) -> dict | None:
+    tab_id = (entry.get("labels") or {}).get("herdr.tab")
+    if tab_id:
+        for t in live_terms:
+            if (t.get("labels") or {}).get("herdr.tab") == tab_id:
+                return t
+    addr = entry.get("address")
+    if addr:
+        for t in live_terms:
+            if t.get("address") == addr:
+                return t
+    where = entry.get("where")
+    if where:
+        for t in live_terms:
+            if (t.get("labels") or {}).get("where") == where:
+                return t
+    return None
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    try:
+        name = validate_name(args.name)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    path = SNAPSHOT_DIR / f"{name}.json"
+    if not path.exists():
+        print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
+        return 1
+
+    d = json.loads(path.read_text(encoding="utf-8"))
+    live_terms = [] if args.force else get_live_terminals()
+
+    resumed_in_place = 0
+    started_new = 0
+    skipped = 0
+    errors = []
+
+    for e in d.get("terminals", []):
+        where = e.get("where", "")
+        kind = e.get("kind", "shell")
+        restore_argv = e.get("restore_argv") or []
+        cwd = e.get("cwd") or str(Path.home())
+        if not Path(cwd).exists():
+            if not args.json:
+                print(f"[UYARI] Klasör yok ({cwd}), $HOME kullanılacak: {where}")
+            cwd = str(Path.home())
+
+        match = None if args.force else find_matching_live(e, live_terms)
+
+        if match is not None:
+            m_addr = match.get("address", "")
+            m_where = (match.get("labels") or {}).get("where") or where
+            if kind == "agy":
+                if is_terminal_running_agy(match):
+                    if not args.json:
+                        print(f"[ATLANDI - agy zaten çalışıyor] {m_addr} ({m_where})")
+                    skipped += 1
+                    continue
+                shell_cmd = f"cd {shlex.quote(cwd)} && " + " ".join(shlex.quote(a) for a in restore_argv)
+                send_cmd = [HERDR_BIN, "send", m_addr, shell_cmd]
+                if args.dry_run:
+                    if not args.json:
+                        print(f"[DRY-RUN IN-PLACE] {m_addr} ({m_where}) <- {shell_cmd}")
+                    resumed_in_place += 1
+                else:
+                    res = subprocess.run(send_cmd, capture_output=True, text=True)
+                    if res.returncode == 0:
+                        if not args.json:
+                            print(f"[DEVAM ETTİRİLDİ] {m_addr} ({m_where}) -> {' '.join(restore_argv)}")
+                        resumed_in_place += 1
+                    else:
+                        err = f"{m_addr} ({m_where}): {res.stderr.strip()}"
+                        errors.append(err)
+                        if not args.json:
+                            print(f"[HATA] {err}", file=sys.stderr)
+            else:
+                if not args.json:
+                    print(f"[ATLANDI - shell zaten açık] {m_addr} ({m_where})")
+                skipped += 1
+            continue
+
+        cmd = [HERDR_BIN, "run", "--bg", "--keep", "--no-parent", "--cwd", cwd]
+        for k, v in (e.get("labels") or {}).items():
+            cmd.extend(["--label", f"{k}={v}"])
+        if restore_argv:
+            cmd.append("--")
+            cmd.extend(restore_argv)
+
+        if args.dry_run:
+            if not args.json:
+                print("[DRY-RUN NEW]", " ".join(shlex.quote(c) for c in cmd))
+            started_new += 1
+        else:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                if not args.json:
+                    print(f"[YENİ BAŞLATILDI] {where} -> {' '.join(restore_argv or ['zsh'])}")
+                started_new += 1
+            else:
+                err = f"{where}: {res.stderr.strip()}"
+                errors.append(err)
+                if not args.json:
+                    print(f"[HATA] {err}", file=sys.stderr)
+
+    if args.json:
+        print(json.dumps({
+            "name": name,
+            "resumed_in_place": resumed_in_place,
+            "started_new": started_new,
+            "skipped": skipped,
+            "errors": errors,
+        }, ensure_ascii=False))
+        return 0 if not errors else 1
+
+    print(f"\nTamamlandı: {resumed_in_place} mevcut sekmede başlatıldı, {started_new} yeni açıldı, {skipped} atlandı.")
+    return 0 if not errors else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="hc-snapshot", description="Herdr (hc) düzen snapshot ve geri yükleme aracı")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_save = sub.add_parser("save", help="Mevcut hc düzeninin snapshot'ını al")
+    p_save.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_save.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_save.set_defaults(func=cmd_save)
+
+    p_list = sub.add_parser("list", help="Kayıtlı snapshot'ları listele")
+    p_list.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_list.set_defaults(func=cmd_list)
+
+    p_show = sub.add_parser("show", help="Bir snapshot'ın içeriğini göster")
+    p_show.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_show.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_show.set_defaults(func=cmd_show)
+
+    p_del = sub.add_parser("delete", help="Kayıtlı bir snapshot'ı sil")
+    p_del.add_argument("name", help="Silinecek snapshot adı")
+    p_del.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_restore = sub.add_parser("restore", help="Snapshot'tan terminalleri yeniden başlat")
+    p_restore.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_restore.add_argument("--dry-run", action="store_true", help="Başlatmadan çalıştırılacak komutları göster")
+    p_restore.add_argument("--force", action="store_true", help="Aynı konumda açık terminal olsa bile yeniden başlat")
+    p_restore.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_restore.set_defaults(func=cmd_restore)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
