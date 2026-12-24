@@ -1,7 +1,7 @@
-// Herdr mod: AGY Snapshots
-// Save and restore Herdr layouts with exact Antigravity (agy) conversation IDs,
-// multi-agent / allowlisted command support, space & single-tab restore,
-// external volume safety checks, auto-save toggle, and 2-step delete confirmation.
+// Herdr mod: Herdr Snapshots
+// Save and restore full or space-scoped Herdr layouts with exact Antigravity (agy)
+// conversation IDs, zero-latency live status summary, Space Hibernate (Save & Close),
+// multi-agent / allowlisted commands, external volume safety, and auto-save.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -11,7 +11,10 @@ import {
   exec,
   home,
   notify,
+  panes,
   props,
+  run,
+  spaces,
   terminals,
   theme,
 } from "herdr";
@@ -19,6 +22,13 @@ import {
 function formatTime(iso) {
   if (!iso) return "";
   return iso.replace("T", " ").slice(0, 16);
+}
+
+function sanitizeName(raw) {
+  return (raw || "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "") || "snapshot";
 }
 
 function groupBySpace(list) {
@@ -36,10 +46,40 @@ function groupBySpace(list) {
   return groups;
 }
 
-export default class AgySnapshot extends View {
+function getTermLiveState(term, livePanes) {
+  const p =
+    (term.tab_id && livePanes.find((x) => x.tab === term.tab_id)) ||
+    (term.address && livePanes.find((x) => x.terminal === term.address)) ||
+    null;
+
+  if (!p) return "missing";
+  if (term.kind === "shell") return "running";
+  if (term.kind === "agy") {
+    return p.app === "antigravity" || p.program?.key === "antigravity" || p.program?.key === "agy"
+      ? "running"
+      : "ready";
+  }
+  return !p.program?.shell ? "running" : "ready";
+}
+
+function summarizeSnapshotLive(snap, livePanes) {
+  let running = 0;
+  let ready = 0;
+  let missing = 0;
+  for (const term of snap.terminals || []) {
+    const st = getTermLiveState(term, livePanes);
+    if (st === "running") running++;
+    else if (st === "ready") ready++;
+    else missing++;
+  }
+  return { running, ready, missing, actionable: ready + missing };
+}
+
+export default class HerdrSnapshots extends View {
   init(_props, cx) {
     this.snapshots = [];
     this.autosave = false;
+    this.saveScope = "full"; // "full" | "space"
     this.expanded = null;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null; // { name, opts, missingVolumes }
@@ -48,7 +88,7 @@ export default class AgySnapshot extends View {
     this.error = "";
     this.inputFocused = false;
     this.input = InputState.new({ placeholder: "Snapshot name (default) — Enter to save" });
-    this.input.on("submit", (_e, cx) => this.saveSnapshot(cx));
+    this.input.on("submit", (_e, cx) => this.saveSnapshot({ closeSpace: false }, cx));
     this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
     this.handle = cx.focus_handle();
@@ -58,6 +98,11 @@ export default class AgySnapshot extends View {
 
   binPath() {
     return `${home()}/.local/bin/hc-snapshot`;
+  }
+
+  activeSpace() {
+    const list = spaces() || [];
+    return list.find((s) => s.active) || list[0] || null;
   }
 
   refresh(cx) {
@@ -93,7 +138,7 @@ export default class AgySnapshot extends View {
           this.status = "";
         } else {
           this.status = this.autosave ? "Auto-save ON (every 10 min)" : "Auto-save OFF";
-          notify({ title: "AGY Auto-save", body: this.status, level: "info" });
+          notify({ title: "Herdr Snapshots", body: this.status, level: "info" });
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -104,27 +149,48 @@ export default class AgySnapshot extends View {
     });
   }
 
-  saveSnapshot(cx) {
+  saveSnapshot(opts, cx) {
     if (this.busy) return;
-    const name = (this.input.value() || "").trim() || "default";
+    const { closeSpace = false } = opts || {};
+    const activeSp = this.activeSpace();
+    const isSpaceScope = this.saveScope === "space" || closeSpace;
+
+    if (isSpaceScope && !activeSp) {
+      this.error = "No active space to save.";
+      cx.notify();
+      return;
+    }
+
+    const typed = (this.input.value() || "").trim();
+    const name = typed || (isSpaceScope ? sanitizeName(activeSp.name) : "default");
+
     this.busy = true;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null;
-    this.status = `Saving '${name}'…`;
+    this.status = isSpaceScope
+      ? `Saving space '${activeSp.name}' as '${name}'…`
+      : `Saving '${name}'…`;
     this.error = "";
     cx.notify();
 
+    const argv = ["save", name, "--json"];
+    if (isSpaceScope) argv.push("--space", activeSp.id);
+
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(this.binPath(), ["save", name, "--json"]);
+        const res = await exec(this.binPath(), argv);
+        const info = JSON.parse(res.stdout || "{}");
         if (res.code !== 0) {
-          this.error = (res.stderr || res.stdout || "Save failed").trim();
+          this.error = info.error || (res.stderr || res.stdout || "Save failed").trim();
           this.status = "";
         } else {
-          const info = JSON.parse(res.stdout || "{}");
-          const msg = `'${info.name}' saved (${info.count} tabs · ${info.agy_count} agy)`;
-          this.status = msg;
-          notify({ title: "AGY Snapshot Saved", body: msg, level: "info" });
+          const scopeTag = info.scope === "space" ? `space '${info.space_name}'` : "full";
+          const msg = `'${info.name}' saved (${scopeTag} · ${info.count} tabs · ${info.agy_count} agy)`;
+          this.status = closeSpace ? `${msg} — closed space` : msg;
+          notify({ title: closeSpace ? "Space Hibernated" : "Snapshot Saved", body: msg, level: "info" });
+          if (closeSpace && activeSp) {
+            run("space.close", { id: activeSp.id, confirmed: true });
+          }
           const listRes = await exec(this.binPath(), ["list", "--json"]);
           const data = JSON.parse(listRes.stdout || "{}");
           this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
@@ -145,7 +211,7 @@ export default class AgySnapshot extends View {
     this.busy = true;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null;
-    const scopeLabel = tab ? `tab` : (space ? `space '${space}'` : `'${name}'`);
+    const scopeLabel = tab ? "tab" : (space ? `space '${space}'` : `'${name}'`);
     this.status = `Restoring ${scopeLabel}…`;
     this.error = "";
     cx.notify();
@@ -173,7 +239,7 @@ export default class AgySnapshot extends View {
             this.error = (info.errors?.join("; ") || res.stderr || "Restore had errors").trim();
           }
           this.status = `Restored ${scopeLabel}: ${msg}`;
-          notify({ title: "AGY Snapshot Restored", body: `${scopeLabel}: ${msg}`, level: res.code === 0 ? "info" : "warning" });
+          notify({ title: "Snapshot Restored", body: `${scopeLabel}: ${msg}`, level: res.code === 0 ? "info" : "warning" });
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -215,10 +281,13 @@ export default class AgySnapshot extends View {
 
   render(cx) {
     const t = theme();
+    const livePanes = panes() || [];
     const liveCount = terminals().length;
+    const activeSp = this.activeSpace();
+    const isSpaceScope = this.saveScope === "space";
 
     return v_flex()
-      .id("agy-snapshot")
+      .id("herdr-snapshots")
       .track_focus(this.handle)
       .on_key_down((e) => {
         if (e.key === "escape") closeOverlay(props().overlay);
@@ -226,7 +295,7 @@ export default class AgySnapshot extends View {
       .size_full()
       .min_h(0)
       .p(18)
-      .gap(12)
+      .gap(11)
       .bg(t.popover)
       .text_size(12)
       .child(
@@ -238,7 +307,7 @@ export default class AgySnapshot extends View {
             h_flex()
               .items_center()
               .gap(8)
-              .child(div().text_size(15).font_semibold().text_color(t.foreground).child("AGY Snapshots"))
+              .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Herdr Snapshots"))
               .child(
                 div()
                   .px(7)
@@ -256,7 +325,7 @@ export default class AgySnapshot extends View {
               .gap(8)
               .child(
                 div()
-                  .id("agy-snap-autosave")
+                  .id("hs-autosave")
                   .px(8)
                   .py(3)
                   .rounded(5)
@@ -272,7 +341,7 @@ export default class AgySnapshot extends View {
               )
               .child(
                 div()
-                  .id("agy-snap-esc")
+                  .id("hs-esc")
                   .px(6)
                   .py(2)
                   .rounded(5)
@@ -286,36 +355,105 @@ export default class AgySnapshot extends View {
           ),
       )
       .child(
-        h_flex()
-          .gap(8)
-          .items_center()
+        v_flex()
+          .gap(7)
           .child(
-            Input.new(this.input)
-              .flex_1()
-              .h(34)
-              .px(10)
-              .rounded(8)
-              .border_1()
-              .border_color(this.inputFocused ? t.accent : t.border)
-              .bg(t.background)
-              .text_size(12.5)
-              .text_color(t.foreground),
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(
+                div()
+                  .id("hs-scope-full")
+                  .px(9)
+                  .py(3)
+                  .rounded(6)
+                  .bg(!isSpaceScope ? t.selected : t.raised)
+                  .border_1()
+                  .border_color(!isSpaceScope ? t.accent : t.border)
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(!isSpaceScope ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    this.saveScope = "full";
+                    cx.notify();
+                  })
+                  .child("All Spaces"),
+              )
+              .when(Boolean(activeSp), (el) =>
+                el.child(
+                  div()
+                    .id("hs-scope-space")
+                    .px(9)
+                    .py(3)
+                    .rounded(6)
+                    .bg(isSpaceScope ? t.selected : t.raised)
+                    .border_1()
+                    .border_color(isSpaceScope ? t.accent : t.border)
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(isSpaceScope ? t.foreground : t.muted)
+                    .cursor_pointer()
+                    .on_click((_e, cx) => {
+                      this.saveScope = "space";
+                      cx.notify();
+                    })
+                    .child(`This Space: ${activeSp.name}`),
+                ),
+              ),
           )
           .child(
-            div()
-              .id("agy-snap-save")
-              .h(34)
-              .px(14)
-              .rounded(8)
-              .bg(t.solid)
-              .text_color(t.solid_foreground)
-              .font_semibold()
-              .flex()
+            h_flex()
+              .gap(8)
               .items_center()
-              .cursor_pointer()
-              .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
-              .on_click((_e, cx) => this.saveSnapshot(cx))
-              .child(this.busy ? "Working…" : "Save Snapshot"),
+              .child(
+                Input.new(this.input)
+                  .flex_1()
+                  .h(34)
+                  .px(10)
+                  .rounded(8)
+                  .border_1()
+                  .border_color(this.inputFocused ? t.accent : t.border)
+                  .bg(t.background)
+                  .text_size(12.5)
+                  .text_color(t.foreground),
+              )
+              .child(
+                div()
+                  .id("hs-save")
+                  .h(34)
+                  .px(13)
+                  .rounded(8)
+                  .bg(t.solid)
+                  .text_color(t.solid_foreground)
+                  .font_semibold()
+                  .flex()
+                  .items_center()
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
+                  .on_click((_e, cx) => this.saveSnapshot({ closeSpace: false }, cx))
+                  .child(this.busy ? "Working…" : (isSpaceScope ? "Save Space" : "Save")),
+              )
+              .when(isSpaceScope && Boolean(activeSp), (el) =>
+                el.child(
+                  div()
+                    .id("hs-hibernate")
+                    .h(34)
+                    .px(11)
+                    .rounded(8)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.foreground)
+                    .font_semibold()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).border_color(t.accent))
+                    .on_click((_e, cx) => this.saveSnapshot({ closeSpace: true }, cx))
+                    .child("Save & Close"),
+                ),
+              ),
           ),
       )
       .when(Boolean(this.pendingVolumeRestore), (el) => {
@@ -340,7 +478,7 @@ export default class AgySnapshot extends View {
                 .justify_end()
                 .child(
                   div()
-                    .id("agy-vol-cancel")
+                    .id("hs-vol-cancel")
                     .px(10)
                     .py(4)
                     .rounded(6)
@@ -357,7 +495,7 @@ export default class AgySnapshot extends View {
                 )
                 .child(
                   div()
-                    .id("agy-vol-force")
+                    .id("hs-vol-force")
                     .px(10)
                     .py(4)
                     .rounded(6)
@@ -414,12 +552,15 @@ export default class AgySnapshot extends View {
                     .rounded(8)
                     .bg(t.surface)
                     .text_color(t.muted)
-                    .child("No saved snapshots yet. Click 'Save Snapshot' or press Enter to capture your current layout."),
+                    .child("No saved snapshots yet. Click 'Save' or press Enter to capture your layout."),
                 ]
               : this.snapshots.map((snap) => {
                   const isOpen = this.expanded === snap.name;
                   const isConfirming = this.confirmDelete === snap.name;
                   const missingVols = snap.missing_volumes || [];
+                  const live = summarizeSnapshotLive(snap, livePanes);
+                  const allRunning = live.actionable === 0 && (snap.count || 0) > 0;
+
                   const metaParts = [`${snap.count} tabs`, `${snap.agy_count} agy`];
                   if ((snap.cmd_count || 0) > 0) metaParts.push(`${snap.cmd_count} cmd`);
 
@@ -446,6 +587,18 @@ export default class AgySnapshot extends View {
                                 .items_center()
                                 .gap(6)
                                 .child(div().font_semibold().text_size(13).text_color(t.foreground).child(snap.name))
+                                .when(snap.scope === "space", (el) =>
+                                  el.child(
+                                    div()
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(4)
+                                      .bg(t.raised)
+                                      .text_size(10)
+                                      .text_color(t.accent)
+                                      .child("space"),
+                                  ),
+                                )
                                 .when(Boolean(snap.is_auto), (el) =>
                                   el.child(
                                     div()
@@ -510,14 +663,14 @@ export default class AgySnapshot extends View {
                                 .px(10)
                                 .py(4)
                                 .rounded(6)
-                                .bg(t.accent)
+                                .bg(allRunning ? t.raised : t.accent)
                                 .text_size(11)
                                 .font_semibold()
-                                .text_color(t.accent_foreground)
+                                .text_color(allRunning ? t.done : t.accent_foreground)
                                 .cursor_pointer()
-                                .hover((s) => s.bg(t.solid).text_color(t.solid_foreground))
+                                .hover((s) => s.bg(allRunning ? t.hover : t.solid).text_color(allRunning ? t.foreground : t.solid_foreground))
                                 .on_click((_e, cx) => this.restoreSnapshot(snap.name, {}, cx))
-                                .child("Restore"),
+                                .child(allRunning ? "All running" : `Restore (${live.actionable})`),
                             )
                             .when(!isConfirming, (el) =>
                               el.child(
@@ -584,8 +737,11 @@ export default class AgySnapshot extends View {
                           .border_color(t.border)
                           .gap(8)
                           .children(
-                            groups.map((grp, gIdx) =>
-                              v_flex()
+                            groups.map((grp, gIdx) => {
+                              const grpActionable = grp.items.filter(
+                                (it) => getTermLiveState(it, livePanes) !== "running",
+                              ).length;
+                              return v_flex()
                                 .id(`snap-grp-${snap.name}-${gIdx}`)
                                 .gap(4)
                                 .child(
@@ -607,26 +763,32 @@ export default class AgySnapshot extends View {
                                         .rounded(4)
                                         .bg(t.raised)
                                         .text_size(10.5)
-                                        .text_color(t.accent)
+                                        .text_color(grpActionable > 0 ? t.accent : t.dim)
                                         .cursor_pointer()
                                         .hover((s) => s.bg(t.hover).text_color(t.foreground))
                                         .on_click((_e, cx) =>
                                           this.restoreSnapshot(snap.name, { space: grp.space }, cx),
                                         )
-                                        .child("Restore Space"),
+                                        .child(grpActionable > 0 ? `Restore Space (${grpActionable})` : "Running"),
                                     ),
                                 )
                                 .children(
                                   grp.items.map((term, idx) => {
                                     const tabKey = term.tab_id || term.address || term.where;
-                                    const kindColor =
-                                      term.kind === "agy"
+                                    const liveSt = getTermLiveState(term, livePanes);
+                                    const isRunning = liveSt === "running";
+                                    const statusLabel = liveSt === "running" ? "running" : (liveSt === "ready" ? "ready" : "new");
+                                    const statusColor = liveSt === "running" ? t.dim : (liveSt === "ready" ? t.working : t.accent);
+                                    const kindColor = isRunning
+                                      ? t.dim
+                                      : term.kind === "agy"
                                         ? t.accent
                                         : term.kind === "agent"
                                           ? t.done
                                           : term.kind === "cmd"
                                             ? t.working
                                             : t.dim;
+
                                     return h_flex()
                                       .id(`snap-term-${snap.name}-${gIdx}-${idx}`)
                                       .items_center()
@@ -647,7 +809,7 @@ export default class AgySnapshot extends View {
                                           .child(
                                             div()
                                               .truncate()
-                                              .text_color(t.foreground)
+                                              .text_color(isRunning ? t.dim : t.foreground)
                                               .child(term.where || term.address),
                                           )
                                           .child(
@@ -663,24 +825,30 @@ export default class AgySnapshot extends View {
                                           ),
                                       )
                                       .child(
-                                        div()
-                                          .id(`snap-run-tab-${snap.name}-${gIdx}-${idx}`)
-                                          .px(6)
-                                          .py(1)
-                                          .rounded(4)
-                                          .bg(t.raised)
-                                          .text_size(10.5)
-                                          .text_color(t.muted)
-                                          .cursor_pointer()
-                                          .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
-                                          .on_click((_e, cx) =>
-                                            this.restoreSnapshot(snap.name, { tab: tabKey }, cx),
-                                          )
-                                          .child("▶"),
+                                        h_flex()
+                                          .items_center()
+                                          .gap(6)
+                                          .child(div().text_size(10).text_color(statusColor).child(statusLabel))
+                                          .child(
+                                            div()
+                                              .id(`snap-run-tab-${snap.name}-${gIdx}-${idx}`)
+                                              .px(6)
+                                              .py(1)
+                                              .rounded(4)
+                                              .bg(t.raised)
+                                              .text_size(10.5)
+                                              .text_color(isRunning ? t.dim : t.muted)
+                                              .cursor_pointer()
+                                              .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
+                                              .on_click((_e, cx) =>
+                                                this.restoreSnapshot(snap.name, { tab: tabKey }, cx),
+                                              )
+                                              .child("▶"),
+                                          ),
                                       );
                                   }),
-                                ),
-                            ),
+                                );
+                            }),
                           ),
                       );
                     });

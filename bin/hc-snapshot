@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-hc-snapshot: Save and restore Herdr (herdr-core) terminal layouts,
+hc-snapshot: Save and restore Herdr (herdr-core) full or space-scoped layouts,
 including exact Antigravity (agy) conversation IDs even when multiple
 agy sessions share the same working directory, plus multi-agent / allowlisted
 commands, space/tab selective restore, mount-safety checks, and auto-snapshots.
@@ -27,7 +27,7 @@ DOCS_JSON = HERDR_STATE_DIR / "docs.json"
 SNAPSHOT_DIR = Path.home() / ".config/herdr-snapshots"
 AUTO_HISTORY_DIR = SNAPSHOT_DIR / ".auto-history"
 CONFIG_PATH = SNAPSHOT_DIR / "config.json"
-LAUNCH_AGENT_LABEL = "com.herdr.agy-snapshot"
+LAUNCH_AGENT_LABEL = "com.herdr.snapshots"
 LAUNCH_AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -69,6 +69,11 @@ def load_config() -> dict:
         except Exception:
             pass
     return cfg
+
+
+def sanitize_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip("-.")
+    return cleaned or "snapshot"
 
 
 def validate_name(name: str) -> str:
@@ -182,7 +187,7 @@ def find_missing_volumes(entries: list[dict]) -> list[str]:
     return sorted(missing)
 
 
-def capture_snapshot(name: str) -> tuple[dict, list[tuple[str, str, str]]]:
+def capture_snapshot(name: str, space_filter: str | None = None) -> tuple[dict, list[tuple[str, str, str]]]:
     if not TERMINALS_JSON.exists():
         raise FileNotFoundError(f"{TERMINALS_JSON} bulunamadı.")
 
@@ -217,6 +222,9 @@ def capture_snapshot(name: str) -> tuple[dict, list[tuple[str, str, str]]]:
 
     entries = []
     unresolved = []
+    matched_space_name: str | None = None
+    matched_space_id: str | None = None
+
     for t in live_terms:
         addr = t.get("address", "")
         labels = t.get("labels") or {}
@@ -231,6 +239,13 @@ def capture_snapshot(name: str) -> tuple[dict, list[tuple[str, str, str]]]:
         where = labels.get("where") or ""
         space_id = labels.get("herdr.space") or ""
         space_name = space_name_by_id.get(space_id) or space_name_from_where(where)
+
+        if space_filter:
+            sf = space_filter.strip()
+            if sf not in (space_id, space_name):
+                continue
+            matched_space_name = space_name
+            matched_space_id = space_id or matched_space_id
 
         is_agy = app == "antigravity" or fg_name == "agy" or fg_bin == "agy"
         if is_agy:
@@ -277,15 +292,19 @@ def capture_snapshot(name: str) -> tuple[dict, list[tuple[str, str, str]]]:
             }
         )
 
+    scope = "space" if space_filter else "full"
     snapshot = {
         "name": name,
+        "scope": scope,
+        "space_name": matched_space_name or (space_filter if space_filter else None),
+        "space_id": matched_space_id,
         "saved_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "count": len(entries),
         "agy_count": sum(1 for e in entries if e["kind"] == "agy"),
         "agent_count": sum(1 for e in entries if e["kind"] in ("agy", "agent")),
         "cmd_count": sum(1 for e in entries if e["kind"] == "cmd"),
         "terminals": entries,
-        "herdr_docs": docs,
+        "herdr_docs": docs if scope == "full" else None,
     }
     return snapshot, unresolved
 
@@ -299,16 +318,30 @@ def snapshot_fingerprint(snapshot: dict) -> str:
 
 
 def cmd_save(args: argparse.Namespace) -> int:
+    raw_name = args.name
+    if not raw_name:
+        if args.space:
+            raw_name = sanitize_name(args.space)
+        else:
+            raw_name = "default"
     try:
-        name = validate_name(args.name)
+        name = validate_name(raw_name)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 1
 
     try:
-        snapshot, unresolved = capture_snapshot(name)
+        snapshot, unresolved = capture_snapshot(name, space_filter=args.space)
     except FileNotFoundError as e:
         print(f"Hata: {e}", file=sys.stderr)
+        return 1
+
+    if args.space and snapshot["count"] == 0:
+        msg = f"'{args.space}' space'i için canlı terminal bulunamadı."
+        if args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(f"Hata: {msg}", file=sys.stderr)
         return 1
 
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -318,6 +351,8 @@ def cmd_save(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({
             "name": name,
+            "scope": snapshot["scope"],
+            "space_name": snapshot["space_name"],
             "path": str(out_path),
             "saved_at": snapshot["saved_at"],
             "count": snapshot["count"],
@@ -328,7 +363,8 @@ def cmd_save(args: argparse.Namespace) -> int:
         }, ensure_ascii=False))
         return 0
 
-    print(f"Snapshot kaydedildi: {out_path} ({snapshot['count']} terminal)\n")
+    scope_str = f"space: {snapshot['space_name']}" if snapshot["scope"] == "space" else "full"
+    print(f"Snapshot kaydedildi ({scope_str}): {out_path} ({snapshot['count']} terminal)\n")
     print(f"{'ID':<5} {'TÜR':<6} {'KONUM (WHERE)':<36} {'CONVERSATION / DETAY'}")
     print("-" * 92)
     for e in snapshot["terminals"]:
@@ -465,6 +501,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                 missing_vols = find_missing_volumes(terms)
                 items.append({
                     "name": f.stem,
+                    "scope": d.get("scope", "full"),
+                    "space_name": d.get("space_name"),
                     "is_auto": f.stem == "auto",
                     "saved_at": d.get("saved_at", ""),
                     "count": d.get("count", len(terms)),
@@ -476,6 +514,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                         {
                             "address": t.get("address", ""),
                             "space": t.get("space") or space_name_from_where(t.get("where", "")),
+                            "space_id": (t.get("labels") or {}).get("herdr.space", ""),
                             "where": t.get("where", ""),
                             "tab_id": (t.get("labels") or {}).get("herdr.tab", ""),
                             "kind": t.get("kind", "shell"),
@@ -488,10 +527,19 @@ def cmd_list(args: argparse.Namespace) -> int:
                     ],
                 })
             except Exception:
-                items.append({"name": f.stem, "is_auto": f.stem == "auto", "saved_at": "", "count": 0, "agy_count": 0, "missing_volumes": [], "terminals": []})
+                items.append({
+                    "name": f.stem,
+                    "scope": "full",
+                    "space_name": None,
+                    "is_auto": f.stem == "auto",
+                    "saved_at": "",
+                    "count": 0,
+                    "agy_count": 0,
+                    "missing_volumes": [],
+                    "terminals": [],
+                })
 
-    # Put "default" first, "auto" second, then alphabetical
-    items.sort(key=lambda x: (0 if x["name"] == "default" else (1 if x["name"] == "auto" else 2), x["name"]))
+    items.sort(key=lambda x: (0 if x["name"] == "default" else (1 if x["name"] == "auto" else (2 if x["scope"] == "full" else 3)), x["name"]))
 
     if args.json:
         print(json.dumps({
@@ -503,10 +551,11 @@ def cmd_list(args: argparse.Namespace) -> int:
     if not items:
         print("Henüz kayıtlı snapshot yok.")
         return 0
-    print(f"{'AD':<20} {'TERMİNAL':<10} {'AGY':<6} {'TARİH'}")
-    print("-" * 66)
+    print(f"{'AD':<22} {'KAPSAM':<10} {'TERMİNAL':<10} {'AGY':<6} {'TARİH'}")
+    print("-" * 78)
     for it in items:
-        print(f"{it['name']:<20} {it['count']:<10} {it['agy_count']:<6} {it['saved_at']}")
+        sc = f"space" if it["scope"] == "space" else "full"
+        print(f"{it['name']:<22} {sc:<10} {it['count']:<10} {it['agy_count']:<6} {it['saved_at']}")
     return 0
 
 
@@ -524,7 +573,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(d, ensure_ascii=False))
         return 0
-    print(f"Snapshot: {d.get('name')} | Tarih: {d.get('saved_at')} | Terminal: {d.get('count')}\n")
+    print(f"Snapshot: {d.get('name')} ({d.get('scope', 'full')}) | Tarih: {d.get('saved_at')} | Terminal: {d.get('count')}\n")
     print(f"{'TÜR':<6} {'KONUM (WHERE)':<36} {'KOMUT / CWD'}")
     print("-" * 95)
     for e in d.get("terminals", []):
@@ -629,7 +678,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
     d = json.loads(path.read_text(encoding="utf-8"))
     entries = filter_entries(d.get("terminals", []), args.space, args.tab)
 
-    # Check missing external /Volumes/... mounts before launching anything
     missing_vols = find_missing_volumes(entries)
     if missing_vols and not args.allow_missing_volumes and not args.dry_run:
         msg = f"Harici disk bağlı değil: {', '.join(missing_vols)}"
@@ -737,8 +785,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="hc-snapshot", description="Herdr (hc) düzen snapshot ve geri yükleme aracı")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_save = sub.add_parser("save", help="Mevcut hc düzeninin snapshot'ını al")
-    p_save.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_save = sub.add_parser("save", help="Mevcut hc düzeninin (veya tek bir space'in) snapshot'ını al")
+    p_save.add_argument("name", nargs="?", default=None, help="Snapshot adı (varsayılan: default veya space adı)")
+    p_save.add_argument("--space", default=None, help="Yalnızca belirtilen space'in snapshot'ını al (ad veya herdr.space ID)")
     p_save.add_argument("--json", action="store_true", help="JSON çıktı")
     p_save.set_defaults(func=cmd_save)
 

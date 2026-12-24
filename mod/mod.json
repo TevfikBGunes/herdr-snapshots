@@ -1,15 +1,15 @@
 {
   "place": "none",
   "overlay": {
-    "width": 640,
-    "height": 540
+    "width": 660,
+    "height": 560
   },
   "palette": [
     {
-      "title": "AGY Snapshots",
+      "title": "Herdr Snapshots",
       "command": "mod.open",
-      "args": { "name": "agy-snapshot" },
-      "words": "snapshot restore save agy antigravity layout session autosave"
+      "args": { "name": "herdr-snapshots" },
+      "words": "snapshot restore save hibernate freeze agy antigravity layout session autosave space"
     }
   ]
 }
