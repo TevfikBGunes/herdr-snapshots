@@ -26,6 +26,7 @@ HERDR_STATE_DIR = Path.home() / ".local/state/herdr-core/default"
 TERMINALS_JSON = HERDR_STATE_DIR / "terminals.json"
 DOCS_JSON = HERDR_STATE_DIR / "docs.json"
 SNAPSHOT_DIR = Path.home() / ".config/herdr-snapshots"
+HISTORY_DIR = SNAPSHOT_DIR / ".history"
 AUTO_HISTORY_DIR = SNAPSHOT_DIR / ".auto-history"
 CONFIG_PATH = SNAPSHOT_DIR / "config.json"
 LAUNCH_AGENT_LABEL = "com.herdr.snapshots"
@@ -470,6 +471,85 @@ def snapshot_fingerprint(snapshot: dict) -> str:
     return hashlib.sha256(json.dumps(stable, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _history_dir_for(name: str) -> Path:
+    return HISTORY_DIR / name
+
+
+def _list_history_files(name: str) -> list[Path]:
+    files: list[Path] = []
+    hdir = _history_dir_for(name)
+    if hdir.exists():
+        files.extend(hdir.glob("*.json"))
+    if name == "auto" and AUTO_HISTORY_DIR.exists():
+        files.extend(AUTO_HISTORY_DIR.glob("auto-*.json"))
+    files.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    return files
+
+
+def _resolve_history_path(name: str, rev_id: str) -> Path | None:
+    rev = validate_name(rev_id)
+    for f in _list_history_files(name):
+        if f.stem == rev:
+            return f
+    return None
+
+
+def _archive_previous_snapshot(name: str, current_path: Path, new_fp: str, keep_history: int) -> bool:
+    """Archive current_path into .history/<name>/<stamp>.json if fingerprint changed.
+    Returns True if unchanged (same fingerprint), False otherwise."""
+    if not current_path.exists():
+        return False
+    try:
+        old = json.loads(current_path.read_text(encoding="utf-8"))
+        if snapshot_fingerprint(old) == new_fp:
+            return True
+        if keep_history > 0:
+            hdir = _history_dir_for(name)
+            hdir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            dest = hdir / f"{stamp}.json"
+            if dest.exists():
+                dest = hdir / f"{stamp}-{datetime.now().strftime('%f')[:3]}.json"
+            shutil.copy2(current_path, dest)
+            hist_files = sorted(hdir.glob("*.json"))
+            for stale in hist_files[:-keep_history]:
+                stale.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+def _format_list_terminals(terms: list[dict]) -> list[dict]:
+    tab_counts: dict[str, int] = {}
+    for t in terms:
+        tid = (t.get("labels") or {}).get("herdr.tab", "")
+        if tid:
+            tab_counts[tid] = tab_counts.get(tid, 0) + 1
+    return [
+        {
+            "address": t.get("address", ""),
+            "pane_id": t.get("pane_id", ""),
+            "pane_name": t.get("pane_name", ""),
+            "tab_name": t.get("tab_name", ""),
+            "split_path": t.get("split_path", ""),
+            "tab_pane_count": max(
+                t.get("tab_pane_count") or 1,
+                tab_counts.get((t.get("labels") or {}).get("herdr.tab", ""), 1),
+            ),
+            "space": t.get("space") or space_name_from_where(t.get("where", "")),
+            "space_id": (t.get("labels") or {}).get("herdr.space", ""),
+            "where": t.get("where", ""),
+            "tab_id": (t.get("labels") or {}).get("herdr.tab", ""),
+            "kind": t.get("kind", "shell"),
+            "cwd": t.get("cwd", ""),
+            "conversation_id": t.get("conversation_id"),
+            "conversation_title": t.get("conversation_title", ""),
+            "restore_argv": t.get("restore_argv") or [],
+        }
+        for t in terms
+    ]
+
+
 def cmd_save(args: argparse.Namespace) -> int:
     raw_name = args.name
     if not raw_name:
@@ -497,8 +577,12 @@ def cmd_save(args: argparse.Namespace) -> int:
             print(f"Hata: {msg}", file=sys.stderr)
         return 1
 
+    cfg = load_config()
+    keep_history = cfg.get("auto_keep_history", 5)
+
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = SNAPSHOT_DIR / f"{name}.json"
+    _archive_previous_snapshot(name, out_path, snapshot_fingerprint(snapshot), keep_history)
     out_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     if args.json:
@@ -555,22 +639,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
     auto_path = SNAPSHOT_DIR / "auto.json"
     new_fp = snapshot_fingerprint(snapshot)
 
-    if auto_path.exists():
-        try:
-            old = json.loads(auto_path.read_text(encoding="utf-8"))
-            if snapshot_fingerprint(old) == new_fp:
-                if args.json:
-                    print(json.dumps({"changed": False, "count": snapshot["count"]}))
-                return 0
-            if keep_history > 0:
-                AUTO_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                shutil.copy2(auto_path, AUTO_HISTORY_DIR / f"auto-{stamp}.json")
-                hist_files = sorted(AUTO_HISTORY_DIR.glob("auto-*.json"))
-                for stale in hist_files[:-keep_history]:
-                    stale.unlink(missing_ok=True)
-        except Exception:
-            pass
+    if _archive_previous_snapshot("auto", auto_path, new_fp, keep_history):
+        if args.json:
+            print(json.dumps({"changed": False, "count": snapshot["count"]}))
+        return 0
 
     auto_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.json:
@@ -651,56 +723,33 @@ def cmd_list(args: argparse.Namespace) -> int:
             try:
                 d = json.loads(f.read_text(encoding="utf-8"))
                 terms = d.get("terminals", [])
-                tab_counts: dict[str, int] = {}
-                for t in terms:
-                    tid = (t.get("labels") or {}).get("herdr.tab", "")
-                    if tid:
-                        tab_counts[tid] = tab_counts.get(tid, 0) + 1
                 missing_vols = find_missing_volumes(terms)
                 items.append({
                     "name": f.stem,
                     "scope": d.get("scope", "full"),
                     "space_name": d.get("space_name"),
+                    "space_id": d.get("space_id"),
                     "is_auto": f.stem == "auto",
                     "saved_at": d.get("saved_at", ""),
                     "count": d.get("count", len(terms)),
                     "agy_count": d.get("agy_count", sum(1 for t in terms if t.get("kind") == "agy")),
                     "agent_count": d.get("agent_count", sum(1 for t in terms if t.get("kind") in ("agy", "agent"))),
                     "cmd_count": d.get("cmd_count", sum(1 for t in terms if t.get("kind") == "cmd")),
+                    "history_count": len(_list_history_files(f.stem)),
                     "missing_volumes": missing_vols,
-                    "terminals": [
-                        {
-                            "address": t.get("address", ""),
-                            "pane_id": t.get("pane_id", ""),
-                            "pane_name": t.get("pane_name", ""),
-                            "tab_name": t.get("tab_name", ""),
-                            "split_path": t.get("split_path", ""),
-                            "tab_pane_count": max(
-                                t.get("tab_pane_count") or 1,
-                                tab_counts.get((t.get("labels") or {}).get("herdr.tab", ""), 1),
-                            ),
-                            "space": t.get("space") or space_name_from_where(t.get("where", "")),
-                            "space_id": (t.get("labels") or {}).get("herdr.space", ""),
-                            "where": t.get("where", ""),
-                            "tab_id": (t.get("labels") or {}).get("herdr.tab", ""),
-                            "kind": t.get("kind", "shell"),
-                            "cwd": t.get("cwd", ""),
-                            "conversation_id": t.get("conversation_id"),
-                            "conversation_title": t.get("conversation_title", ""),
-                            "restore_argv": t.get("restore_argv") or [],
-                        }
-                        for t in terms
-                    ],
+                    "terminals": _format_list_terminals(terms),
                 })
             except Exception:
                 items.append({
                     "name": f.stem,
                     "scope": "full",
                     "space_name": None,
+                    "space_id": None,
                     "is_auto": f.stem == "auto",
                     "saved_at": "",
                     "count": 0,
                     "agy_count": 0,
+                    "history_count": 0,
                     "missing_volumes": [],
                     "terminals": [],
                 })
@@ -759,10 +808,141 @@ def cmd_delete(args: argparse.Namespace) -> int:
         print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
         return 1
     path.unlink()
+    hdir = _history_dir_for(name)
+    if hdir.exists():
+        shutil.rmtree(hdir, ignore_errors=True)
     if args.json:
         print(json.dumps({"deleted": name}))
     else:
         print(f"Silindi: {name}")
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    try:
+        name = validate_name(args.name)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    revs = []
+    for f in _list_history_files(name):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            terms = d.get("terminals", [])
+            revs.append({
+                "rev_id": f.stem,
+                "saved_at": d.get("saved_at", ""),
+                "count": d.get("count", len(terms)),
+                "agy_count": d.get("agy_count", sum(1 for t in terms if t.get("kind") == "agy")),
+                "cmd_count": d.get("cmd_count", sum(1 for t in terms if t.get("kind") == "cmd")),
+                "missing_volumes": find_missing_volumes(terms),
+                "terminals": _format_list_terminals(terms),
+            })
+        except Exception:
+            continue
+    if args.json:
+        print(json.dumps({"name": name, "revisions": revs}, ensure_ascii=False))
+        return 0
+    if not revs:
+        print(f"'{name}' için geçmiş sürüm yok.")
+        return 0
+    print(f"'{name}' geçmiş sürümleri ({len(revs)}):\n")
+    print(f"{'REV':<22} {'TERMİNAL':<10} {'AGY':<6} {'TARİH'}")
+    print("-" * 64)
+    for r in revs:
+        print(f"{r['rev_id']:<22} {r['count']:<10} {r['agy_count']:<6} {r['saved_at']}")
+    return 0
+
+
+def cmd_rename(args: argparse.Namespace) -> int:
+    try:
+        old_name = validate_name(args.old_name)
+        new_name = validate_name(args.new_name)
+    except ValueError as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        else:
+            print(str(e), file=sys.stderr)
+        return 1
+    if old_name == new_name:
+        if args.json:
+            print(json.dumps({"old_name": old_name, "new_name": new_name}))
+        return 0
+    src = SNAPSHOT_DIR / f"{old_name}.json"
+    dst = SNAPSHOT_DIR / f"{new_name}.json"
+    if not src.exists():
+        msg = f"Snapshot bulunamadı: {old_name}"
+        if args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    if dst.exists():
+        msg = f"'{new_name}' adında bir snapshot zaten var."
+        if args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    d = json.loads(src.read_text(encoding="utf-8"))
+    d["name"] = new_name
+    dst.write_text(json.dumps(d, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    src.unlink()
+    old_hdir = _history_dir_for(old_name)
+    new_hdir = _history_dir_for(new_name)
+    if old_hdir.exists() and not new_hdir.exists():
+        old_hdir.rename(new_hdir)
+    if args.json:
+        print(json.dumps({"old_name": old_name, "new_name": new_name}, ensure_ascii=False))
+    else:
+        print(f"Yeniden adlandırıldı: {old_name} -> {new_name}")
+    return 0
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    try:
+        src_name = validate_name(args.source)
+        new_name = validate_name(args.target)
+    except ValueError as e:
+        if args.json:
+            print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        else:
+            print(str(e), file=sys.stderr)
+        return 1
+    if args.rev:
+        src_path = _resolve_history_path(src_name, args.rev)
+        if not src_path:
+            msg = f"Geçmiş sürüm bulunamadı: {src_name}@{args.rev}"
+            if args.json:
+                print(json.dumps({"error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+    else:
+        src_path = SNAPSHOT_DIR / f"{src_name}.json"
+        if not src_path.exists():
+            msg = f"Snapshot bulunamadı: {src_name}"
+            if args.json:
+                print(json.dumps({"error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+    dst_path = SNAPSHOT_DIR / f"{new_name}.json"
+    if dst_path.exists() and not args.force:
+        msg = f"'{new_name}' adında bir snapshot zaten var."
+        if args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    d = json.loads(src_path.read_text(encoding="utf-8"))
+    d["name"] = new_name
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    dst_path.write_text(json.dumps(d, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps({"source": src_name, "rev": args.rev, "name": new_name, "count": d.get("count", 0)}, ensure_ascii=False))
+    else:
+        print(f"Kalıcı snapshot oluşturuldu: {new_name} ({d.get('count', 0)} terminal)")
     return 0
 
 
@@ -1268,10 +1448,21 @@ def cmd_restore(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 1
-    path = SNAPSHOT_DIR / f"{name}.json"
-    if not path.exists():
-        print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
-        return 1
+    rev_id = getattr(args, "rev", None)
+    if rev_id:
+        try:
+            path = _resolve_history_path(name, rev_id)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        if not path or not path.exists():
+            print(f"Geçmiş sürüm bulunamadı: {name}@{rev_id}", file=sys.stderr)
+            return 1
+    else:
+        path = SNAPSHOT_DIR / f"{name}.json"
+        if not path.exists():
+            print(f"Snapshot bulunamadı: {path}", file=sys.stderr)
+            return 1
 
     d = json.loads(path.read_text(encoding="utf-8"))
     all_entries = d.get("terminals", [])
@@ -1558,8 +1749,28 @@ def main() -> int:
     p_del.add_argument("--json", action="store_true", help="JSON çıktı")
     p_del.set_defaults(func=cmd_delete)
 
+    p_hist = sub.add_parser("history", help="Bir snapshot'ın geçmiş sürümlerini listele")
+    p_hist.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_hist.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_hist.set_defaults(func=cmd_history)
+
+    p_ren = sub.add_parser("rename", help="Kayıtlı bir snapshot'ı yeniden adlandır")
+    p_ren.add_argument("old_name", help="Mevcut snapshot adı")
+    p_ren.add_argument("new_name", help="Yeni snapshot adı")
+    p_ren.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_ren.set_defaults(func=cmd_rename)
+
+    p_prom = sub.add_parser("promote", help="auto veya geçmiş bir sürümü kalıcı isimli snapshot yap")
+    p_prom.add_argument("source", help="Kaynak snapshot adı (ör. auto)")
+    p_prom.add_argument("target", help="Yeni kalıcı snapshot adı")
+    p_prom.add_argument("--rev", default=None, help="Opsiyonel geçmiş sürüm ID'si")
+    p_prom.add_argument("--force", action="store_true", help="Aynı isimde snapshot varsa üzerine yaz")
+    p_prom.add_argument("--json", action="store_true", help="JSON çıktı")
+    p_prom.set_defaults(func=cmd_promote)
+
     p_restore = sub.add_parser("restore", help="Snapshot'tan terminalleri yeniden başlat")
     p_restore.add_argument("name", nargs="?", default="default", help="Snapshot adı (varsayılan: default)")
+    p_restore.add_argument("--rev", default=None, help="Belirli bir geçmiş sürümden geri yükle")
     p_restore.add_argument("--space", default=None, help="Yalnızca belirtilen space'i geri yükle")
     p_restore.add_argument("--tab", default=None, help="Yalnızca belirtilen sekmeyi (tab_id / address / where) geri yükle")
     p_restore.add_argument("--pane", default=None, help="Yalnızca belirtilen pane'i (pane_id / address) geri yükle")

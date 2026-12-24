@@ -1,7 +1,8 @@
 // Herdr mod: Herdr Snapshots
 // Save and restore full or space-scoped Herdr layouts with exact Antigravity (agy)
-// conversation IDs, zero-latency live status summary, Space Hibernate (Save & Close),
-// multi-agent / allowlisted commands, external volume safety, and auto-save.
+// conversation IDs, multi-pane split restore, version history with single-pane restore,
+// promote/rename, active-space filtering, pending-only Details view, external volume safety,
+// and auto-save.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -151,8 +152,12 @@ function resolveSnapshotLiveStates(snap, livePanes) {
   return { statesByTerm, snapTabCounts, running, ready, missing, actionable: ready + missing };
 }
 
-function summarizeSnapshotLive(snap, livePanes) {
-  return resolveSnapshotLiveStates(snap, livePanes);
+function isSnapForActiveSpace(snap, activeSp) {
+  if (!activeSp || snap.scope !== "space") return false;
+  return (
+    (Boolean(snap.space_id) && snap.space_id === activeSp.id) ||
+    (Boolean(snap.space_name) && snap.space_name === activeSp.name)
+  );
 }
 
 export default class HerdrSnapshots extends View {
@@ -160,7 +165,14 @@ export default class HerdrSnapshots extends View {
     this.snapshots = [];
     this.autosave = false;
     this.saveScope = "full"; // "full" | "space"
-    this.expanded = null;
+    this.listFilter = "all"; // "all" | "active-space" | "full" | "space"
+    this.expanded = null; // snapshot name showing Details
+    this.pendingOnly = false; // filter Details to ready/new panes only
+    this.historyOpen = null; // snapshot name showing History
+    this.historyBySnap = {}; // name -> revisions[]
+    this.expandedRev = null; // `${name}@${rev_id}`
+    this.inlineEdit = null; // { mode: "rename"|"promote", source, rev, value }
+    this.inlineInput = null;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null; // { name, opts, missingVolumes }
     this.busy = false;
@@ -185,6 +197,74 @@ export default class HerdrSnapshots extends View {
     return list.find((s) => s.active) || list[0] || null;
   }
 
+  closeInlineEdit() {
+    if (this.inlineInput) {
+      try { this.inlineInput.release(); } catch (_e) {}
+      this.inlineInput = null;
+    }
+    this.inlineEdit = null;
+  }
+
+  openInlineEdit(mode, source, rev, defaultValue, cx) {
+    this.closeInlineEdit();
+    this.confirmDelete = null;
+    this.inlineEdit = { mode, source, rev: rev || null };
+    this.inlineInput = InputState.new({ value: defaultValue, placeholder: "New snapshot name" });
+    this.inlineInput.on("submit", (_e, cx) => this.submitInlineEdit(cx));
+    this.inlineInput.focus();
+    cx.notify();
+  }
+
+  submitInlineEdit(cx) {
+    if (!this.inlineEdit || !this.inlineInput || this.busy) return;
+    const target = (this.inlineInput.value() || "").trim();
+    if (!target) {
+      this.error = "Snapshot name cannot be empty.";
+      cx.notify();
+      return;
+    }
+    const { mode, source, rev } = this.inlineEdit;
+    this.busy = true;
+    this.error = "";
+    this.status = mode === "rename" ? `Renaming '${source}' → '${target}'…` : `Saving '${target}'…`;
+    cx.notify();
+
+    const argv =
+      mode === "rename"
+        ? ["rename", source, target, "--json"]
+        : ["promote", source, target, "--json", ...(rev ? ["--rev", rev] : [])];
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.binPath(), argv);
+        const info = JSON.parse(res.stdout || "{}");
+        if (res.code !== 0) {
+          this.error = info.error || (res.stderr || "Operation failed").trim();
+          this.status = "";
+        } else {
+          this.closeInlineEdit();
+          if (mode === "rename") {
+            if (this.expanded === source) this.expanded = target;
+            if (this.historyOpen === source) this.historyOpen = target;
+            this.status = `Renamed '${source}' → '${target}'`;
+          } else {
+            this.status = `Saved permanent snapshot '${target}'`;
+            notify({ title: "Snapshot Pinned", body: `'${target}' created`, level: "info" });
+          }
+          const listRes = await exec(this.binPath(), ["list", "--json"]);
+          const data = JSON.parse(listRes.stdout || "{}");
+          this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+          this.autosave = Boolean(data.autosave);
+        }
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+        this.status = "";
+      }
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
   refresh(cx) {
     cx.spawn(async (cx) => {
       try {
@@ -193,6 +273,30 @@ export default class HerdrSnapshots extends View {
         this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
         this.autosave = Boolean(data.autosave);
         this.error = "";
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+  }
+
+  toggleHistory(name, cx) {
+    if (this.historyOpen === name) {
+      this.historyOpen = null;
+      this.expandedRev = null;
+      cx.notify();
+      return;
+    }
+    this.historyOpen = name;
+    this.expanded = null;
+    this.expandedRev = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(this.binPath(), ["history", name, "--json"]);
+        const data = JSON.parse(res.stdout || "{}");
+        this.historyBySnap[name] = Array.isArray(data.revisions) ? data.revisions : [];
       } catch (e) {
         this.error = String(e?.message ?? e);
       }
@@ -247,6 +351,7 @@ export default class HerdrSnapshots extends View {
     this.busy = true;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null;
+    this.closeInlineEdit();
     this.status = isSpaceScope
       ? `Saving space '${activeSp.name}' as '${name}'…`
       : `Saving '${name}'…`;
@@ -275,6 +380,11 @@ export default class HerdrSnapshots extends View {
           const data = JSON.parse(listRes.stdout || "{}");
           this.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
           this.autosave = Boolean(data.autosave);
+          if (this.historyOpen === name) {
+            const hRes = await exec(this.binPath(), ["history", name, "--json"]);
+            const hData = JSON.parse(hRes.stdout || "{}");
+            this.historyBySnap[name] = Array.isArray(hData.revisions) ? hData.revisions : [];
+          }
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -287,16 +397,18 @@ export default class HerdrSnapshots extends View {
 
   restoreSnapshot(name, opts, cx) {
     if (this.busy) return;
-    const { space = null, tab = null, pane = null, allowMissingVolumes = false } = opts || {};
+    const { space = null, tab = null, pane = null, rev = null, allowMissingVolumes = false } = opts || {};
     this.busy = true;
     this.confirmDelete = null;
     this.pendingVolumeRestore = null;
-    const scopeLabel = pane ? "pane" : (tab ? "tab" : (space ? `space '${space}'` : `'${name}'`));
+    const revSuffix = rev ? `@${rev}` : "";
+    const scopeLabel = pane ? `pane${revSuffix}` : (tab ? `tab${revSuffix}` : (space ? `space '${space}'${revSuffix}` : `'${name}${revSuffix}'`));
     this.status = `Restoring ${scopeLabel}…`;
     this.error = "";
     cx.notify();
 
     const argv = ["restore", name, "--json"];
+    if (rev) argv.push("--rev", rev);
     if (space) argv.push("--space", space);
     if (tab) argv.push("--tab", tab);
     if (pane) argv.push("--pane", pane);
@@ -309,7 +421,7 @@ export default class HerdrSnapshots extends View {
         if (info.blocked_by_missing_volumes) {
           this.pendingVolumeRestore = {
             name,
-            opts: { space, tab, pane },
+            opts: { space, tab, pane, rev },
             missingVolumes: info.missing_volumes || [],
           };
           this.status = "";
@@ -335,6 +447,7 @@ export default class HerdrSnapshots extends View {
     if (this.busy) return;
     this.busy = true;
     this.confirmDelete = null;
+    this.closeInlineEdit();
     this.status = `Deleting '${name}'…`;
     this.error = "";
     cx.notify();
@@ -346,6 +459,8 @@ export default class HerdrSnapshots extends View {
           this.error = (res.stderr || "Delete failed").trim();
         } else {
           if (this.expanded === name) this.expanded = null;
+          if (this.historyOpen === name) this.historyOpen = null;
+          delete this.historyBySnap[name];
           this.status = `Deleted '${name}'`;
           const listRes = await exec(this.binPath(), ["list", "--json"]);
           const data = JSON.parse(listRes.stdout || "{}");
@@ -360,6 +475,169 @@ export default class HerdrSnapshots extends View {
     });
   }
 
+  renderTerminalRows(snapName, terms, live, opts, t) {
+    const { rev = null, pendingOnly = false, idPrefix = "snap" } = opts || {};
+    const groups = groupBySpace(terms);
+    const renderedGroups = [];
+
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const grp = groups[gIdx];
+      const visibleItems = pendingOnly
+        ? grp.items.filter((it) => (live.statesByTerm.get(it) || "missing") !== "running")
+        : grp.items;
+      if (visibleItems.length === 0) continue;
+
+      const grpActionable = grp.items.filter(
+        (it) => (live.statesByTerm.get(it) || "missing") !== "running",
+      ).length;
+
+      renderedGroups.push(
+        v_flex()
+          .id(`${idPrefix}-grp-${snapName}-${gIdx}`)
+          .gap(4)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.muted)
+                  .child(`${grp.space} (${visibleItems.length}${pendingOnly ? `/${grp.items.length}` : ""})`),
+              )
+              .child(
+                div()
+                  .id(`${idPrefix}-restore-sp-${snapName}-${gIdx}`)
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(t.raised)
+                  .text_size(10.5)
+                  .text_color(grpActionable > 0 ? t.accent : t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) =>
+                    this.restoreSnapshot(snapName, { space: grp.space, rev }, cx),
+                  )
+                  .child(grpActionable > 0 ? `Restore Space (${grpActionable})` : "Running"),
+              ),
+          )
+          .children(
+            visibleItems.map((term, idx) => {
+              const paneKey = term.pane_id || term.address || "";
+              const tabKey = term.tab_id || term.where;
+              const liveSt = live.statesByTerm.get(term) || "missing";
+              const isRunning = liveSt === "running";
+              const isSplit =
+                (term.tab_pane_count || 1) > 1 ||
+                (term.tab_id && (live.snapTabCounts.get(term.tab_id) || 1) > 1);
+              const rowLocation = term.pane_name
+                ? `${term.where || term.address} · ${term.pane_name}`
+                : (term.where || term.address);
+              const statusLabel = liveSt === "running" ? "running" : (liveSt === "ready" ? "ready" : "new");
+              const statusColor = liveSt === "running" ? t.dim : (liveSt === "ready" ? t.working : t.accent);
+              const kindColor = isRunning
+                ? t.dim
+                : term.kind === "agy"
+                  ? t.accent
+                  : term.kind === "agent"
+                    ? t.done
+                    : term.kind === "cmd"
+                      ? t.working
+                      : t.dim;
+
+              return h_flex()
+                .id(`${idPrefix}-term-${snapName}-${gIdx}-${idx}`)
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .pl(6)
+                .py(2)
+                .rounded(4)
+                .hover((s) => s.bg(t.raised))
+                .text_size(11)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .min_w(0)
+                    .flex_1()
+                    .child(div().w(38).text_color(kindColor).child(term.kind))
+                    .when(Boolean(isSplit), (el) =>
+                      el.child(
+                        div()
+                          .px(4)
+                          .py(1)
+                          .rounded(3)
+                          .bg(t.raised)
+                          .text_size(9.5)
+                          .text_color(t.muted)
+                          .child("split"),
+                      ),
+                    )
+                    .child(
+                      div()
+                        .truncate()
+                        .text_color(isRunning ? t.dim : t.foreground)
+                        .child(rowLocation),
+                    )
+                    .child(
+                      div()
+                        .truncate()
+                        .text_color(t.dim)
+                        .child(
+                          term.conversation_title ||
+                            (term.restore_argv && term.restore_argv.length > 0
+                              ? term.restore_argv.join(" ")
+                              : term.cwd),
+                        ),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(div().text_size(10).text_color(statusColor).child(statusLabel))
+                    .child(
+                      div()
+                        .id(`${idPrefix}-run-tab-${snapName}-${gIdx}-${idx}`)
+                        .px(6)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.raised)
+                        .text_size(10.5)
+                        .text_color(isRunning ? t.dim : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
+                        .on_click((_e, cx) =>
+                          this.restoreSnapshot(
+                            snapName,
+                            paneKey ? { pane: paneKey, rev } : { tab: tabKey, rev },
+                            cx,
+                          ),
+                        )
+                        .child("▶"),
+                    ),
+                );
+            }),
+          ),
+      );
+    }
+
+    if (renderedGroups.length === 0) {
+      return [
+        div()
+          .px(8)
+          .py(6)
+          .text_size(11)
+          .text_color(t.done)
+          .child("All tabs in this snapshot are already running."),
+      ];
+    }
+    return renderedGroups;
+  }
+
   render(cx) {
     const t = theme();
     const livePanes = panes() || [];
@@ -367,16 +645,64 @@ export default class HerdrSnapshots extends View {
     const activeSp = this.activeSpace();
     const isSpaceScope = this.saveScope === "space";
 
+    // Filter & prioritize snapshots for active space
+    const filteredSnaps = this.snapshots
+      .filter((s) => {
+        if (this.listFilter === "active-space") return isSnapForActiveSpace(s, activeSp);
+        if (this.listFilter === "full") return s.scope !== "space";
+        if (this.listFilter === "space") return s.scope === "space";
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const rank = (s) => {
+          if (s.name === "default") return 0;
+          if (s.name === "auto") return 1;
+          if (isSnapForActiveSpace(s, activeSp)) return 2;
+          return s.scope === "full" ? 3 : 4;
+        };
+        const d = rank(a) - rank(b);
+        return d !== 0 ? d : a.name.localeCompare(b.name);
+      });
+
+    const filterPill = (id, key, label) => {
+      const active = this.listFilter === key;
+      return div()
+        .id(id)
+        .px(8)
+        .py(2)
+        .rounded(5)
+        .bg(active ? t.selected : t.raised)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .text_size(10.5)
+        .font_semibold()
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .on_click((_e, cx) => {
+          this.listFilter = key;
+          cx.notify();
+        })
+        .child(label);
+    };
+
     return v_flex()
       .id("herdr-snapshots")
       .track_focus(this.handle)
-      .on_key_down((e) => {
-        if (e.key === "escape") closeOverlay(props().overlay);
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.inlineEdit) {
+            this.closeInlineEdit();
+            cx.notify();
+            return;
+          }
+          closeOverlay(props().overlay);
+        }
       })
       .size_full()
       .min_h(0)
       .p(18)
-      .gap(11)
+      .gap(10)
       .bg(t.popover)
       .text_size(12)
       .child(
@@ -537,6 +863,22 @@ export default class HerdrSnapshots extends View {
               ),
           ),
       )
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(filterPill("hs-f-all", "all", `All (${this.snapshots.length})`))
+              .when(Boolean(activeSp), (el) =>
+                el.child(filterPill("hs-f-cur", "active-space", `This Space`)),
+              )
+              .child(filterPill("hs-f-full", "full", "Full"))
+              .child(filterPill("hs-f-sp", "space", "Spaces")),
+          ),
+      )
       .when(Boolean(this.pendingVolumeRestore), (el) => {
         const p = this.pendingVolumeRestore;
         return el.child(
@@ -626,21 +968,30 @@ export default class HerdrSnapshots extends View {
           .overflow_y_scrollbar()
           .gap(8)
           .children(
-            this.snapshots.length === 0
+            filteredSnaps.length === 0
               ? [
                   div()
                     .p(16)
                     .rounded(8)
                     .bg(t.surface)
                     .text_color(t.muted)
-                    .child("No saved snapshots yet. Click 'Save' or press Enter to capture your layout."),
+                    .child(
+                      this.snapshots.length === 0
+                        ? "No saved snapshots yet. Click 'Save' or press Enter to capture your layout."
+                        : "No snapshots match this filter.",
+                    ),
                 ]
-              : this.snapshots.map((snap) => {
+              : filteredSnaps.map((snap) => {
                   const isOpen = this.expanded === snap.name;
+                  const isHistOpen = this.historyOpen === snap.name;
                   const isConfirming = this.confirmDelete === snap.name;
+                  const isEditingThis =
+                    Boolean(this.inlineEdit) && this.inlineEdit.source === snap.name && !this.inlineEdit.rev;
                   const missingVols = snap.missing_volumes || [];
-                  const live = summarizeSnapshotLive(snap, livePanes);
+                  const live = resolveSnapshotLiveStates(snap, livePanes);
                   const allRunning = live.actionable === 0 && (snap.count || 0) > 0;
+                  const isActiveMatch = isSnapForActiveSpace(snap, activeSp);
+                  const histCount = snap.history_count || 0;
 
                   const metaParts = [`${snap.count} tabs`, `${snap.agy_count} agy`];
                   if ((snap.cmd_count || 0) > 0) metaParts.push(`${snap.cmd_count} cmd`);
@@ -649,7 +1000,7 @@ export default class HerdrSnapshots extends View {
                     .id(`snap-card-${snap.name}`)
                     .rounded(8)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(isActiveMatch ? t.accent : t.border)
                     .bg(t.surface)
                     .p(10)
                     .gap(8)
@@ -668,6 +1019,18 @@ export default class HerdrSnapshots extends View {
                                 .items_center()
                                 .gap(6)
                                 .child(div().font_semibold().text_size(13).text_color(t.foreground).child(snap.name))
+                                .when(isActiveMatch, (el) =>
+                                  el.child(
+                                    div()
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(4)
+                                      .bg(t.selected)
+                                      .text_size(10)
+                                      .text_color(t.accent)
+                                      .child("active"),
+                                  ),
+                                )
                                 .when(snap.scope === "space", (el) =>
                                   el.child(
                                     div()
@@ -720,11 +1083,45 @@ export default class HerdrSnapshots extends View {
                         .child(
                           h_flex()
                             .items_center()
-                            .gap(6)
+                            .gap(5)
+                            .when(histCount > 0, (el) =>
+                              el.child(
+                                div()
+                                  .id(`snap-hist-${snap.name}`)
+                                  .px(7)
+                                  .py(4)
+                                  .rounded(6)
+                                  .bg(isHistOpen ? t.selected : t.raised)
+                                  .text_size(11)
+                                  .text_color(isHistOpen ? t.foreground : t.muted)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                  .on_click((_e, cx) => this.toggleHistory(snap.name, cx))
+                                  .child(`History (${histCount})`),
+                              ),
+                            )
                             .child(
                               div()
                                 .id(`snap-preview-${snap.name}`)
-                                .px(8)
+                                .px(7)
+                                .py(4)
+                                .rounded(6)
+                                .bg(isOpen ? t.selected : t.raised)
+                                .text_size(11)
+                                .text_color(isOpen ? t.foreground : t.muted)
+                                .cursor_pointer()
+                                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                .on_click((_e, cx) => {
+                                  this.expanded = isOpen ? null : snap.name;
+                                  if (this.expanded) this.historyOpen = null;
+                                  cx.notify();
+                                })
+                                .child(isOpen ? "Hide" : "Details"),
+                            )
+                            .child(
+                              div()
+                                .id(`snap-edit-${snap.name}`)
+                                .px(7)
                                 .py(4)
                                 .rounded(6)
                                 .bg(t.raised)
@@ -733,15 +1130,19 @@ export default class HerdrSnapshots extends View {
                                 .cursor_pointer()
                                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                                 .on_click((_e, cx) => {
-                                  this.expanded = isOpen ? null : snap.name;
-                                  cx.notify();
+                                  if (snap.is_auto) {
+                                    const stamp = (snap.saved_at || "").replace(/[^0-9]/g, "").slice(4, 12) || "pinned";
+                                    this.openInlineEdit("promote", snap.name, null, `auto-${stamp}`, cx);
+                                  } else {
+                                    this.openInlineEdit("rename", snap.name, null, snap.name, cx);
+                                  }
                                 })
-                                .child(isOpen ? "Hide" : "Details"),
+                                .child(snap.is_auto ? "Pin" : "Rename"),
                             )
                             .child(
                               div()
                                 .id(`snap-restore-${snap.name}`)
-                                .px(10)
+                                .px(9)
                                 .py(4)
                                 .rounded(6)
                                 .bg(allRunning ? t.raised : t.accent)
@@ -757,7 +1158,7 @@ export default class HerdrSnapshots extends View {
                               el.child(
                                 div()
                                   .id(`snap-del-${snap.name}`)
-                                  .px(7)
+                                  .px(6)
                                   .py(4)
                                   .rounded(6)
                                   .text_size(11)
@@ -766,6 +1167,7 @@ export default class HerdrSnapshots extends View {
                                   .hover((s) => s.bg(t.hover).text_color(t.blocked))
                                   .on_click((_e, cx) => {
                                     this.confirmDelete = snap.name;
+                                    this.closeInlineEdit();
                                     cx.notify();
                                   })
                                   .child("×"),
@@ -809,150 +1211,218 @@ export default class HerdrSnapshots extends View {
                             ),
                         ),
                     )
-                    .when(isOpen, (el) => {
-                      const groups = groupBySpace(snap.terminals);
-                      return el.child(
+                    .when(isEditingThis && Boolean(this.inlineInput), (el) =>
+                      el.child(
+                        h_flex()
+                          .pt(6)
+                          .border_t_1()
+                          .border_color(t.border)
+                          .gap(6)
+                          .items_center()
+                          .child(
+                            div()
+                              .text_size(11)
+                              .text_color(t.muted)
+                              .child(this.inlineEdit.mode === "promote" ? "Save copy as:" : "Rename to:"),
+                          )
+                          .child(
+                            Input.new(this.inlineInput)
+                              .flex_1()
+                              .h(28)
+                              .px(8)
+                              .rounded(6)
+                              .border_1()
+                              .border_color(t.accent)
+                              .bg(t.background)
+                              .text_size(11.5)
+                              .text_color(t.foreground),
+                          )
+                          .child(
+                            div()
+                              .id(`snap-inline-ok-${snap.name}`)
+                              .px(9)
+                              .py(4)
+                              .rounded(6)
+                              .bg(t.solid)
+                              .text_size(11)
+                              .font_semibold()
+                              .text_color(t.solid_foreground)
+                              .cursor_pointer()
+                              .on_click((_e, cx) => this.submitInlineEdit(cx))
+                              .child("Save"),
+                          )
+                          .child(
+                            div()
+                              .id(`snap-inline-cancel-${snap.name}`)
+                              .px(7)
+                              .py(4)
+                              .rounded(6)
+                              .bg(t.raised)
+                              .text_size(11)
+                              .text_color(t.muted)
+                              .cursor_pointer()
+                              .on_click((_e, cx) => {
+                                this.closeInlineEdit();
+                                cx.notify();
+                              })
+                              .child("Cancel"),
+                          ),
+                      ),
+                    )
+                    .when(isOpen, (el) =>
+                      el.child(
                         v_flex()
                           .pt(8)
                           .border_t_1()
                           .border_color(t.border)
                           .gap(8)
+                          .child(
+                            h_flex()
+                              .items_center()
+                              .justify_between()
+                              .child(
+                                div()
+                                  .text_size(10.5)
+                                  .text_color(t.dim)
+                                  .child(`${live.running} running · ${live.ready} ready · ${live.missing} new`),
+                              )
+                              .child(
+                                div()
+                                  .id(`snap-pending-toggle-${snap.name}`)
+                                  .px(7)
+                                  .py(2)
+                                  .rounded(5)
+                                  .bg(this.pendingOnly ? t.selected : t.raised)
+                                  .border_1()
+                                  .border_color(this.pendingOnly ? t.accent : t.border)
+                                  .text_size(10.5)
+                                  .text_color(this.pendingOnly ? t.foreground : t.muted)
+                                  .cursor_pointer()
+                                  .on_click((_e, cx) => {
+                                    this.pendingOnly = !this.pendingOnly;
+                                    cx.notify();
+                                  })
+                                  .child(
+                                    this.pendingOnly
+                                      ? `Pending only (${live.actionable})`
+                                      : `Show pending (${live.actionable})`,
+                                  ),
+                              ),
+                          )
                           .children(
-                            groups.map((grp, gIdx) => {
-                              const grpActionable = grp.items.filter(
-                                (it) => (live.statesByTerm.get(it) || "missing") !== "running",
-                              ).length;
-                              return v_flex()
-                                .id(`snap-grp-${snap.name}-${gIdx}`)
-                                .gap(4)
-                                .child(
-                                  h_flex()
-                                    .items_center()
-                                    .justify_between()
+                            this.renderTerminalRows(
+                              snap.name,
+                              snap.terminals,
+                              live,
+                              { rev: null, pendingOnly: this.pendingOnly, idPrefix: "det" },
+                              t,
+                            ),
+                          ),
+                      ),
+                    )
+                    .when(isHistOpen, (el) => {
+                      const revs = this.historyBySnap[snap.name] || [];
+                      return el.child(
+                        v_flex()
+                          .pt(8)
+                          .border_t_1()
+                          .border_color(t.border)
+                          .gap(6)
+                          .children(
+                            revs.length === 0
+                              ? [div().text_size(11).text_color(t.dim).child("Loading history…")]
+                              : revs.map((r, rIdx) => {
+                                  const revKey = `${snap.name}@${r.rev_id}`;
+                                  const isRevOpen = this.expandedRev === revKey;
+                                  const rLive = resolveSnapshotLiveStates(r, livePanes);
+                                  return v_flex()
+                                    .id(`hist-row-${snap.name}-${rIdx}`)
+                                    .rounded(6)
+                                    .bg(t.raised)
+                                    .p(8)
+                                    .gap(6)
                                     .child(
-                                      div()
-                                        .text_size(11)
-                                        .font_semibold()
-                                        .text_color(t.muted)
-                                        .child(`${grp.space} (${grp.items.length})`),
-                                    )
-                                    .child(
-                                      div()
-                                        .id(`snap-restore-sp-${snap.name}-${gIdx}`)
-                                        .px(7)
-                                        .py(2)
-                                        .rounded(4)
-                                        .bg(t.raised)
-                                        .text_size(10.5)
-                                        .text_color(grpActionable > 0 ? t.accent : t.dim)
-                                        .cursor_pointer()
-                                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                                        .on_click((_e, cx) =>
-                                          this.restoreSnapshot(snap.name, { space: grp.space }, cx),
-                                        )
-                                        .child(grpActionable > 0 ? `Restore Space (${grpActionable})` : "Running"),
-                                    ),
-                                )
-                                .children(
-                                  grp.items.map((term, idx) => {
-                                    const paneKey = term.pane_id || term.address || "";
-                                    const tabKey = term.tab_id || term.where;
-                                    const liveSt = live.statesByTerm.get(term) || "missing";
-                                    const isRunning = liveSt === "running";
-                                    const isSplit =
-                                      (term.tab_pane_count || 1) > 1 ||
-                                      (term.tab_id && (live.snapTabCounts.get(term.tab_id) || 1) > 1);
-                                    const rowLocation = term.pane_name
-                                      ? `${term.where || term.address} · ${term.pane_name}`
-                                      : (term.where || term.address);
-                                    const statusLabel = liveSt === "running" ? "running" : (liveSt === "ready" ? "ready" : "new");
-                                    const statusColor = liveSt === "running" ? t.dim : (liveSt === "ready" ? t.working : t.accent);
-                                    const kindColor = isRunning
-                                      ? t.dim
-                                      : term.kind === "agy"
-                                        ? t.accent
-                                        : term.kind === "agent"
-                                          ? t.done
-                                          : term.kind === "cmd"
-                                            ? t.working
-                                            : t.dim;
-
-                                    return h_flex()
-                                      .id(`snap-term-${snap.name}-${gIdx}-${idx}`)
-                                      .items_center()
-                                      .justify_between()
-                                      .gap(8)
-                                      .pl(6)
-                                      .py(2)
-                                      .rounded(4)
-                                      .hover((s) => s.bg(t.raised))
-                                      .text_size(11)
-                                      .child(
-                                        h_flex()
-                                          .items_center()
-                                          .gap(6)
-                                          .min_w(0)
-                                          .flex_1()
-                                          .child(div().w(38).text_color(kindColor).child(term.kind))
-                                          .when(Boolean(isSplit), (el) =>
-                                            el.child(
+                                      h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(8)
+                                        .child(
+                                          h_flex()
+                                            .items_center()
+                                            .gap(8)
+                                            .child(
                                               div()
-                                                .px(4)
-                                                .py(1)
-                                                .rounded(3)
-                                                .bg(t.raised)
-                                                .text_size(9.5)
+                                                .text_size(11.5)
+                                                .font_semibold()
+                                                .text_color(t.foreground)
+                                                .child(formatTime(r.saved_at) || r.rev_id),
+                                            )
+                                            .child(
+                                              div()
+                                                .text_size(10.5)
                                                 .text_color(t.muted)
-                                                .child("split"),
+                                                .child(`${r.count} tabs · ${r.agy_count} agy`),
                                             ),
-                                          )
-                                          .child(
-                                            div()
-                                              .truncate()
-                                              .text_color(isRunning ? t.dim : t.foreground)
-                                              .child(rowLocation),
-                                          )
-                                          .child(
-                                            div()
-                                              .truncate()
-                                              .text_color(t.dim)
-                                              .child(
-                                                term.conversation_title ||
-                                                  (term.restore_argv && term.restore_argv.length > 0
-                                                    ? term.restore_argv.join(" ")
-                                                    : term.cwd),
-                                              ),
-                                          ),
-                                      )
-                                      .child(
-                                        h_flex()
-                                          .items_center()
+                                        )
+                                        .child(
+                                          h_flex()
+                                            .items_center()
+                                            .gap(5)
+                                            .child(
+                                              div()
+                                                .id(`hist-inspect-${snap.name}-${rIdx}`)
+                                                .px(7)
+                                                .py(3)
+                                                .rounded(5)
+                                                .bg(t.surface)
+                                                .text_size(10.5)
+                                                .text_color(t.muted)
+                                                .cursor_pointer()
+                                                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                                .on_click((_e, cx) => {
+                                                  this.expandedRev = isRevOpen ? null : revKey;
+                                                  cx.notify();
+                                                })
+                                                .child(isRevOpen ? "Hide" : "Tabs"),
+                                            )
+                                            .child(
+                                              div()
+                                                .id(`hist-restore-${snap.name}-${rIdx}`)
+                                                .px(8)
+                                                .py(3)
+                                                .rounded(5)
+                                                .bg(t.accent)
+                                                .text_size(10.5)
+                                                .font_semibold()
+                                                .text_color(t.accent_foreground)
+                                                .cursor_pointer()
+                                                .hover((s) => s.bg(t.solid).text_color(t.solid_foreground))
+                                                .on_click((_e, cx) =>
+                                                  this.restoreSnapshot(snap.name, { rev: r.rev_id }, cx),
+                                                )
+                                                .child(`Restore (${rLive.actionable})`),
+                                            ),
+                                        ),
+                                    )
+                                    .when(isRevOpen, (rel) =>
+                                      rel.child(
+                                        v_flex()
+                                          .pt(6)
+                                          .border_t_1()
+                                          .border_color(t.border)
                                           .gap(6)
-                                          .child(div().text_size(10).text_color(statusColor).child(statusLabel))
-                                          .child(
-                                            div()
-                                              .id(`snap-run-tab-${snap.name}-${gIdx}-${idx}`)
-                                              .px(6)
-                                              .py(1)
-                                              .rounded(4)
-                                              .bg(t.raised)
-                                              .text_size(10.5)
-                                              .text_color(isRunning ? t.dim : t.muted)
-                                              .cursor_pointer()
-                                              .hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
-                                              .on_click((_e, cx) =>
-                                                this.restoreSnapshot(
-                                                  snap.name,
-                                                  paneKey ? { pane: paneKey } : { tab: tabKey },
-                                                  cx,
-                                                ),
-                                              )
-                                              .child("▶"),
+                                          .children(
+                                            this.renderTerminalRows(
+                                              snap.name,
+                                              r.terminals,
+                                              rLive,
+                                              { rev: r.rev_id, pendingOnly: false, idPrefix: `rev-${rIdx}` },
+                                              t,
+                                            ),
                                           ),
-                                      );
-                                  }),
-                                );
-                            }),
+                                      ),
+                                    );
+                                }),
                           ),
                       );
                     });

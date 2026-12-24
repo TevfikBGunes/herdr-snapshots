@@ -561,5 +561,110 @@ class TestCmdRestoreDryRun(unittest.TestCase):
         self.assertIn('"name": "tests"', lines[1])
 
 
+class TestHistoryPromoteRename(unittest.TestCase):
+    def _sample_snap(self, name: str, count: int, addr: str = "t1"):
+        return {
+            "name": name,
+            "scope": "full",
+            "saved_at": "2026-12-24T12:00:00+00:00",
+            "count": count,
+            "agy_count": 1,
+            "terminals": [
+                {
+                    "address": addr,
+                    "pane_id": "p1",
+                    "space": "work",
+                    "where": "work / main",
+                    "kind": "agy",
+                    "cwd": "/tmp",
+                    "restore_argv": ["agy", "-r", "11111111-2222-3333-4444-555555555555"],
+                    "labels": {"herdr.space": "sp1", "herdr.tab": "tb1", "where": "work / main"},
+                }
+            ],
+        }
+
+    def test_archive_history_list_and_restore_rev(self):
+        with tempfile.TemporaryDirectory() as td:
+            snap_dir = Path(td)
+            hist_dir = snap_dir / ".history"
+            auto_hist = snap_dir / ".auto-history"
+            cur = snap_dir / "work.json"
+            old_snap = self._sample_snap("work", 1, addr="t1")
+            new_snap = self._sample_snap("work", 2, addr="t2")
+            new_snap["terminals"][0]["cwd"] = "/tmp/updated"
+            cur.write_text(json.dumps(old_snap), encoding="utf-8")
+
+            with mock.patch.object(hc, "SNAPSHOT_DIR", snap_dir), \
+                 mock.patch.object(hc, "HISTORY_DIR", hist_dir), \
+                 mock.patch.object(hc, "AUTO_HISTORY_DIR", auto_hist):
+                unchanged = hc._archive_previous_snapshot("work", cur, hc.snapshot_fingerprint(new_snap), 5)
+                self.assertFalse(unchanged)
+                cur.write_text(json.dumps(new_snap), encoding="utf-8")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = hc.cmd_history(argparse.Namespace(name="work", json=True))
+                self.assertEqual(rc, 0)
+                hist_data = json.loads(buf.getvalue())
+                self.assertEqual(len(hist_data["revisions"]), 1)
+                rev_id = hist_data["revisions"][0]["rev_id"]
+
+                # Restore from that specific history revision (--rev)
+                buf2 = io.StringIO()
+                with mock.patch.object(hc, "get_live_terminals", return_value=[]), \
+                     mock.patch.object(hc, "get_live_docs", return_value=None), \
+                     contextlib.redirect_stdout(buf2):
+                    rc2 = hc.cmd_restore(
+                        argparse.Namespace(
+                            name="work",
+                            rev=rev_id,
+                            space=None,
+                            tab=None,
+                            pane=None,
+                            dry_run=True,
+                            force=False,
+                            allow_missing_volumes=False,
+                            json=False,
+                        )
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertIn("11111111-2222-3333-4444-555555555555", buf2.getvalue())
+
+    def test_rename_moves_snapshot_and_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            snap_dir = Path(td)
+            hist_dir = snap_dir / ".history"
+            (snap_dir / "old.json").write_text(json.dumps(self._sample_snap("old", 1)), encoding="utf-8")
+            (hist_dir / "old").mkdir(parents=True)
+            (hist_dir / "old" / "20261224-120000.json").write_text(json.dumps(self._sample_snap("old", 1)), encoding="utf-8")
+
+            with mock.patch.object(hc, "SNAPSHOT_DIR", snap_dir), \
+                 mock.patch.object(hc, "HISTORY_DIR", hist_dir):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = hc.cmd_rename(argparse.Namespace(old_name="old", new_name="renamed", json=True))
+                self.assertEqual(rc, 0)
+                self.assertFalse((snap_dir / "old.json").exists())
+                self.assertTrue((snap_dir / "renamed.json").exists())
+                self.assertTrue((hist_dir / "renamed" / "20261224-120000.json").exists())
+                self.assertEqual(json.loads((snap_dir / "renamed.json").read_text())["name"], "renamed")
+
+    def test_promote_auto_to_permanent_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            snap_dir = Path(td)
+            hist_dir = snap_dir / ".history"
+            (snap_dir / "auto.json").write_text(json.dumps(self._sample_snap("auto", 1)), encoding="utf-8")
+
+            with mock.patch.object(hc, "SNAPSHOT_DIR", snap_dir), \
+                 mock.patch.object(hc, "HISTORY_DIR", hist_dir):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = hc.cmd_promote(argparse.Namespace(source="auto", target="pinned-1", rev=None, force=False, json=True))
+                self.assertEqual(rc, 0)
+                self.assertTrue((snap_dir / "auto.json").exists())
+                self.assertTrue((snap_dir / "pinned-1.json").exists())
+                self.assertEqual(json.loads((snap_dir / "pinned-1.json").read_text())["name"], "pinned-1")
+
+
 if __name__ == "__main__":
     unittest.main()
